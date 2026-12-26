@@ -89,7 +89,7 @@ html[data-panel-theme="dark"]{
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
 button{font:inherit;color:inherit}
 .wrap{max-width:1360px;margin:0 auto;padding:22px 24px 56px}
-.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:16px;flex-wrap:wrap}
+.topbar{display:flex;align-items:center;gap:14px;margin-bottom:16px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:12px;min-width:0}
 .brand img{width:42px;height:42px;border-radius:11px;object-fit:contain;background:var(--surface);border:1px solid var(--border);padding:4px}
 .brand h1{margin:0;font-size:20px;letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
@@ -228,11 +228,7 @@ const panelBodyTemplate = `<div class="wrap">
         <p class="sub" id="hdrStats">正在加载凭证与额度…</p>
       </div>
     </div>
-    <div class="top-actions">
-      <span class="runpill" id="autoPill"><i></i><span id="autoBadge">自动签到运行中</span></span>
-      <button class="pill secondary" id="btnRefreshAll" type="button">刷新额度</button>
-      <button class="pill primary" id="btnAdd" type="button">＋ 添加凭证</button>
-    </div>
+    <span class="runpill" id="autoPill"><i></i><span id="autoBadge">自动签到运行中</span></span>
   </header>
 
   <nav class="tabs" role="tablist">
@@ -278,7 +274,9 @@ const panelBodyTemplate = `<div class="wrap">
       </div>
       <input id="searchBox" type="search" placeholder="搜索名称、邮箱、UID、文件名…" autocomplete="off">
       <span class="spacer"></span>
+      <button class="pill secondary" id="btnRefreshAll" type="button">刷新额度</button>
       <button class="pill secondary" id="btnCheckinAll" type="button">一键签到</button>
+      <button class="pill primary" id="btnAdd" type="button">＋ 添加凭证</button>
     </div>
 
     <div class="cards" id="cards"></div>

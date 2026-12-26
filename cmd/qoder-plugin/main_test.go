@@ -712,6 +712,20 @@ func TestPanelShellsAndCSP(t *testing.T) {
 	if body != string(panelShell.Body) {
 		t.Fatal("panel shell bytes unstable")
 	}
+	// Primary actions live in the toolbar row rather than the top-right corner,
+	// where browser extensions or host overlays can cover them.
+	headerEnd := strings.Index(body, "</header>")
+	if headerEnd < 0 {
+		t.Fatal("panel shell has no header")
+	}
+	for _, id := range []string{`id="btnRefreshAll"`, `id="btnAdd"`, `id="btnCheckinAll"`} {
+		if pos := strings.Index(body, id); pos < 0 || pos < headerEnd {
+			t.Fatalf("action %s must be below the header (pos=%d, headerEnd=%d)", id, pos, headerEnd)
+		}
+	}
+	if strings.Index(body, `id="autoPill"`) > headerEnd {
+		t.Fatal("auto check-in pill should stay in the header")
+	}
 	csp := resp.Headers.Get("Content-Security-Policy")
 	if !strings.Contains(csp, "sha256-") || !strings.Contains(csp, "connect-src 'self'") || !strings.Contains(csp, "frame-ancestors 'self'") {
 		t.Fatalf("panel CSP wrong: %q", csp)
