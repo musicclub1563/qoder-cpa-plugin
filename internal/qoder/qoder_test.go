@@ -354,3 +354,68 @@ func TestTrimModelPrefix(t *testing.T) {
 		t.Fatalf("plain model changed: %q", got)
 	}
 }
+
+func TestModelFriendlyIDsAndResolve(t *testing.T) {
+	entries := []ModelEntry{
+		{Key: "qmodel_38max", Name: "Qwen3.8-Max"},
+		{Key: "qfmodel", Name: "Qwen3.8-Flash"},
+		{Key: "jmodel", Name: "Step 5"},
+		{Key: "gmodel_latest", Name: "GLM-5.4"},
+		{Key: "gfmodel", Name: "GLM-5.3-Flash"},
+		{Key: "kmodel_latest", Name: "Kimi-K3.1-Pro"},
+		{Key: "dmodel", Name: "DeepSeek-V4-Pro"},
+		{Key: "mmodel_latest", Name: "MiniMax-M4"},
+		{Key: "bare_key"},
+	}
+	wantIDs := []string{
+		"Qwen3.8-Max", "Qwen3.8-Flash", "Step-5", "GLM-5.4", "GLM-5.3-Flash",
+		"Kimi-K3.1-Pro", "DeepSeek-V4-Pro", "MiniMax-M4", "bare_key",
+	}
+	ids := ModelIDs(entries)
+	for i, want := range wantIDs {
+		if ids[i] != want {
+			t.Fatalf("ModelIDs[%d] = %q, want %q", i, ids[i], want)
+		}
+	}
+	cases := []struct {
+		asked string
+		want  string
+	}{
+		{"qwen3.8-max", "qmodel_38max"},
+		{"Qwen3.8-Max", "qmodel_38max"},
+		{"QWEN3.8-MAX", "qmodel_38max"},
+		{"qoder/qwen3.8-max", "qmodel_38max"},
+		{"qmodel_38max", "qmodel_38max"},
+		{"Step 5", "jmodel"},
+		{"step-5", "jmodel"},
+		{"qoder/step-5", "jmodel"},
+		{"glm-5.4", "gmodel_latest"},
+		{"kimi-k3.1-pro", "kmodel_latest"},
+		{"deepseek-v4-pro", "dmodel"},
+		{"minimax-m4", "mmodel_latest"},
+		{"bare_key", "bare_key"},
+		{"unknown-model", "unknown-model"},
+		{"qoder/unknown-model", "unknown-model"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := ResolveModel(tc.asked, entries); got != tc.want {
+			t.Fatalf("ResolveModel(%q) = %q, want %q", tc.asked, got, tc.want)
+		}
+	}
+	if got := ResolveModel("anything", nil); got != "anything" {
+		t.Fatalf("ResolveModel without catalog = %q", got)
+	}
+	// A duplicate display name falls back to the raw key for the second entry.
+	dup := []ModelEntry{{Key: "k1", Name: "Same Model"}, {Key: "k2", Name: "Same Model"}}
+	dupIDs := ModelIDs(dup)
+	if dupIDs[0] != "Same-Model" || dupIDs[1] != "k2" {
+		t.Fatalf("duplicate IDs = %+v", dupIDs)
+	}
+	if got := ResolveModel("k2", dup); got != "k2" {
+		t.Fatalf("fallback key resolve = %q", got)
+	}
+	if got := ResolveModel("Same Model", dup); got != "k1" {
+		t.Fatalf("duplicate display name resolve = %q", got)
+	}
+}

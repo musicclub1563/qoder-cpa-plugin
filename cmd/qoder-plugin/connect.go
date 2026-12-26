@@ -170,7 +170,6 @@ func handleConnectAPI(req pluginapi.ManagementRequest) ([]byte, error) {
 }
 
 func connectOAuth(state, rawRegion string) ([]byte, error) {
-	region := qauth.RegionByName(rawRegion)
 	loginFlowsMu.Lock()
 	flow, ok := loginFlows[state]
 	if !ok || flow == nil {
@@ -182,7 +181,14 @@ func connectOAuth(state, rawRegion string) ([]byte, error) {
 		loginFlowsMu.Unlock()
 		return connectJSON(http.StatusOK, connectResponse{Status: "authorization_required", URL: urlStr})
 	}
+	regionName := strings.TrimSpace(rawRegion)
+	if regionName == "" {
+		// The login page opened from an OAuth portal (Qoder国内 / Qoder国际)
+		// carries the region in the flow; the panel dialog always sends one.
+		regionName = flow.Region
+	}
 	loginFlowsMu.Unlock()
+	region := qauth.RegionByName(regionName)
 
 	ticket, err := qauth.StartDeviceFlow(region.Name)
 	if err != nil {

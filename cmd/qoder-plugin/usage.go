@@ -243,21 +243,25 @@ type panelSchedule struct {
 }
 
 type panelModel struct {
-	Key      string   `json:"key"`
-	Name     string   `json:"name,omitempty"`
-	Credits  string   `json:"credits,omitempty"`
-	Regions  []string `json:"regions"`
-	Accounts int      `json:"accounts"`
+	ID        string   `json:"id"`
+	Key       string   `json:"key"`
+	Name      string   `json:"name,omitempty"`
+	Credits   string   `json:"credits,omitempty"`
+	Regions   []string `json:"regions"`
+	CallNames []string `json:"call_names,omitempty"`
+	Accounts  int      `json:"accounts"`
 }
 
 type panelConfig struct {
-	PluginID      string   `json:"plugin_id"`
-	PluginVersion string   `json:"plugin_version"`
-	AutoCheckin   bool     `json:"auto_checkin"`
-	CheckinTime   string   `json:"checkin_time"`
-	LoginBaseURL  string   `json:"login_base_url,omitempty"`
-	StateFile     string   `json:"state_file,omitempty"`
-	CheckinConfig []string `json:"checkin_config,omitempty"`
+	PluginID        string   `json:"plugin_id"`
+	PluginVersion   string   `json:"plugin_version"`
+	AutoCheckin     bool     `json:"auto_checkin"`
+	CheckinTime     string   `json:"checkin_time"`
+	CNModelPrefix   bool     `json:"cn_model_prefix"`
+	IntlModelPrefix bool     `json:"intl_model_prefix"`
+	LoginBaseURL    string   `json:"login_base_url,omitempty"`
+	StateFile       string   `json:"state_file,omitempty"`
+	CheckinConfig   []string `json:"checkin_config,omitempty"`
 }
 
 type panelView struct {
@@ -754,11 +758,15 @@ func buildPanelView(ctx context.Context, refresh string, probe bool) panelView {
 				totals.Claimable++
 			}
 		}
-		for _, model := range account.Models {
+		modelIDs := qoder.ModelIDs(account.Models)
+		for mi, model := range account.Models {
 			agg := modelAgg[model.Key]
 			if agg == nil {
-				agg = &panelModel{Key: model.Key, Name: model.Name, Credits: model.Credits, Regions: []string{}}
+				agg = &panelModel{ID: modelIDs[mi], Key: model.Key, Name: model.Name, Credits: model.Credits, Regions: []string{}}
 				modelAgg[model.Key] = agg
+			}
+			if agg.ID == "" {
+				agg.ID = modelIDs[mi]
 			}
 			if agg.Name == "" {
 				agg.Name = model.Name
@@ -780,9 +788,26 @@ func buildPanelView(ctx context.Context, refresh string, probe bool) panelView {
 		}
 	}
 	totals.CheckedToday = clampCount(totals.CheckedToday, totals.Accounts-totals.Disabled)
+	settingsMu.RLock()
+	settings := pluginSettings
+	settingsMu.RUnlock()
+	cnPrefix, intlPrefix := "", ""
+	if settings.cnModelPrefixEnabled() {
+		cnPrefix = "qoder/"
+	}
+	if settings.intlModelPrefixEnabled() {
+		intlPrefix = "qoder-ai/"
+	}
 	models := make([]panelModel, 0, len(modelAgg))
 	for _, agg := range modelAgg {
 		sort.Strings(agg.Regions)
+		for _, region := range agg.Regions {
+			prefix := cnPrefix
+			if region == "global" {
+				prefix = intlPrefix
+			}
+			agg.CallNames = append(agg.CallNames, prefix+agg.ID)
+		}
 		models = append(models, *agg)
 	}
 	sort.SliceStable(models, func(i, j int) bool {
@@ -796,22 +821,23 @@ func buildPanelView(ctx context.Context, refresh string, probe bool) panelView {
 	view.Accounts = results
 	view.Models = models
 	view.Schedule = buildPanelSchedule(state)
-	settingsMu.RLock()
-	settings := pluginSettings
-	settingsMu.RUnlock()
 	view.Config = panelConfig{
-		PluginID:      pluginID,
-		PluginVersion: pluginVersion,
-		AutoCheckin:   settings.autoCheckinEnabled(),
-		CheckinTime:   settings.CheckinTime,
-		LoginBaseURL:  settings.LoginBaseURL,
-		StateFile:     panelStatePath(),
+		PluginID:        pluginID,
+		PluginVersion:   pluginVersion,
+		AutoCheckin:     settings.autoCheckinEnabled(),
+		CheckinTime:     settings.CheckinTime,
+		CNModelPrefix:   settings.cnModelPrefixEnabled(),
+		IntlModelPrefix: settings.intlModelPrefixEnabled(),
+		LoginBaseURL:    settings.LoginBaseURL,
+		StateFile:       panelStatePath(),
 		CheckinConfig: []string{
 			"plugins:",
 			"  configs:",
 			"    " + pluginID + ":",
 			fmt.Sprintf("      auto_checkin: %t", settings.autoCheckinEnabled()),
 			fmt.Sprintf("      checkin_time: \"%s\"", settings.CheckinTime),
+			fmt.Sprintf("      cn_model_prefix: %t", settings.cnModelPrefixEnabled()),
+			fmt.Sprintf("      intl_model_prefix: %t", settings.intlModelPrefixEnabled()),
 		},
 	}
 	return view

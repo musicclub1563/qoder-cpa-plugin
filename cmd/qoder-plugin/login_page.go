@@ -74,6 +74,11 @@ const loginScriptTemplate = `
   var SALT = 'cli-proxy-api-webui::secure-storage';
   var params = new URLSearchParams(window.location.search);
   var state = (params.get('state') || '').trim();
+  // Portal deep links (Qoder国内 / Qoder国际) preset the region; the generic
+  // link and panel flows leave it selectable.
+  var regionParam = (params.get('region') || '').toLowerCase();
+  if (regionParam === 'intl' || regionParam === 'international' || regionParam === 'qoder-ai') regionParam = 'global';
+  if (regionParam !== 'global' && regionParam !== 'cn') regionParam = '';
   var base = window.location.pathname.split('/v0/resource/')[0];
   var api = base + '/v0/management/plugins/qoder/';
   var hostApi = base + '/v0/management/';
@@ -137,7 +142,13 @@ const loginScriptTemplate = `
     if (!currentKey()) { $('keyPane').hidden = false; $('formPane').hidden = true; $('loginSub').textContent = '需要管理密钥'; return; }
     $('keyPane').hidden = true;
     $('formPane').hidden = false;
-    $('loginSub').textContent = '选择一种方式连接 Qoder 账号';
+    if (regionParam === 'global') {
+      $('loginSub').textContent = 'Qoder 国际版 · 选择一种方式连接账号';
+    } else if (regionParam === 'cn') {
+      $('loginSub').textContent = 'Qoder 国内版 · 选择一种方式连接账号';
+    } else {
+      $('loginSub').textContent = '选择一种方式连接 Qoder 账号';
+    }
   }
   $('keySubmit').addEventListener('click', function () {
     var v = $('keyInput').value.trim();
@@ -272,6 +283,10 @@ const loginScriptTemplate = `
     });
   });
 
+  if (regionParam) {
+    if ($('oauthRegion')) { $('oauthRegion').value = regionParam; $('oauthRegion').disabled = true; }
+    if ($('patRegion')) { $('patRegion').value = regionParam; $('patRegion').disabled = true; }
+  }
   showPane();
 })();
 `

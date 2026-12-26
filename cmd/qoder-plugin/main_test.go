@@ -134,9 +134,27 @@ func TestPluginRegistrationAndRoutes(t *testing.T) {
 	if _, err := handleMethod(pluginabi.MethodAuthIdentifier, nil); err != nil {
 		t.Fatal(err)
 	}
-	ident := decodeResult[identifierResponse](t, mustHandle(t, pluginabi.MethodAuthIdentifier, nil))
+	ident := decodeResult[authIdentifierResponse](t, mustHandle(t, pluginabi.MethodAuthIdentifier, nil))
 	if ident.Identifier != "qoder" {
 		t.Fatalf("identifier = %q", ident.Identifier)
+	}
+	if len(ident.Identifiers) != 2 || ident.Identifiers[0] != "qoder" || ident.Identifiers[1] != "qoder-ai" {
+		t.Fatalf("identifiers = %v", ident.Identifiers)
+	}
+	if len(ident.CredentialProviders) != 1 || ident.CredentialProviders[0] != "qoder" {
+		t.Fatalf("credential_providers = %v", ident.CredentialProviders)
+	}
+	if len(ident.Entries) != 2 || ident.Entries[0].Identifier != "qoder" || ident.Entries[0].Name != "Qoder国内" ||
+		ident.Entries[1].Identifier != "qoder-ai" || ident.Entries[1].Name != "Qoder国际" {
+		t.Fatalf("entries = %+v", ident.Entries)
+	}
+	execIdent := decodeResult[identifierResponse](t, mustHandle(t, pluginabi.MethodExecutorIdentifier, nil))
+	if execIdent.Identifier != "qoder" {
+		t.Fatalf("executor identifier = %q", execIdent.Identifier)
+	}
+	quotaIdent := decodeResult[identifierResponse](t, mustHandle(t, methodQuotaIdentifier, nil))
+	if quotaIdent.Identifier != "qoder" {
+		t.Fatalf("quota identifier = %q", quotaIdent.Identifier)
 	}
 }
 
@@ -152,7 +170,7 @@ func mustHandle(t *testing.T, method string, body []byte) []byte {
 func TestConfigureSettings(t *testing.T) {
 	resetPluginState(t)
 	defer resetPluginState(t)
-	cfg := "plugins:\n  configs:\n    cpa-qoder:\n      auto_checkin: false\n      checkin_time: \"07:30\"\n      login_base_url: \"http://127.0.0.1:8317/\"\n"
+	cfg := "plugins:\n  configs:\n    cpa-qoder:\n      auto_checkin: false\n      checkin_time: \"07:30\"\n      cn_model_prefix: false\n      login_base_url: \"http://127.0.0.1:8317/\"\n"
 	payload, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte(cfg)})
 	_ = mustHandle(t, pluginabi.MethodPluginReconfigure, payload)
 	settingsMu.RLock()
@@ -160,6 +178,12 @@ func TestConfigureSettings(t *testing.T) {
 	settingsMu.RUnlock()
 	if settings.autoCheckinEnabled() {
 		t.Fatal("auto_checkin false not applied")
+	}
+	if settings.cnModelPrefixEnabled() {
+		t.Fatal("cn_model_prefix false not applied")
+	}
+	if !settings.intlModelPrefixEnabled() {
+		t.Fatal("intl_model_prefix should default to true")
 	}
 	if settings.CheckinTime != "07:30" {
 		t.Fatalf("checkin_time = %q", settings.CheckinTime)
@@ -334,8 +358,11 @@ func TestLoginStartAndConnectValidation(t *testing.T) {
 	loginFlowsMu.Lock()
 	flow := loginFlows[resp.State]
 	loginFlowsMu.Unlock()
-	if flow == nil || flow.ExpiresAt.Before(time.Now()) {
+	if flow == nil || flow.ExpiresAt.Before(time.Now()) || flow.Region != "cn" || flow.Provider != "qoder" {
 		t.Fatalf("login flow not stored: %+v", flow)
+	}
+	if !strings.Contains(resp.URL, "region=cn") || resp.Metadata["region"] != "cn" {
+		t.Fatalf("cn portal metadata/url wrong: %+v", resp)
 	}
 	// Polling before a method is chosen stays pending.
 	pollResp := decodeResult[pluginapi.AuthLoginPollResponse](t, mustHandle(t, pluginabi.MethodAuthLoginPoll, []byte(`{"state":"`+resp.State+`"}`)))
@@ -379,6 +406,127 @@ func TestLoginStartAndConnectValidation(t *testing.T) {
 	mgmtResp = decodeResult[pluginapi.ManagementResponse](t, raw)
 	if mgmtResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unsupported connect method status = %d", mgmtResp.StatusCode)
+	}
+}
+
+func TestLoginStartPortalsAndOAuthRegionFallback(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+
+	cn := decodeResult[pluginapi.AuthLoginStartResponse](t, mustHandle(t, pluginabi.MethodAuthLoginStart, []byte(`{"provider":"qoder"}`)))
+	global := decodeResult[pluginapi.AuthLoginStartResponse](t, mustHandle(t, pluginabi.MethodAuthLoginStart, []byte(`{"provider":"qoder-ai"}`)))
+	if cn.Provider != "qoder" || !strings.Contains(cn.URL, "region=cn") {
+		t.Fatalf("cn login start wrong: %+v", cn)
+	}
+	if global.Provider != "qoder-ai" || !strings.Contains(global.URL, "region=global") || global.Metadata["region"] != "global" {
+		t.Fatalf("global login start wrong: %+v", global)
+	}
+	loginFlowsMu.Lock()
+	globalFlow := loginFlows[global.State]
+	cnFlow := loginFlows[cn.State]
+	loginFlowsMu.Unlock()
+	if globalFlow == nil || globalFlow.Region != "global" || globalFlow.Provider != "qoder-ai" {
+		t.Fatalf("global flow wrong: %+v", globalFlow)
+	}
+	if cnFlow == nil || cnFlow.Region != "cn" || cnFlow.Provider != "qoder" {
+		t.Fatalf("cn flow wrong: %+v", cnFlow)
+	}
+
+	startOAuth := func(state string, region string) connectResponse {
+		t.Helper()
+		body, _ := json.Marshal(connectRequest{State: state, Method: "oauth", Region: region})
+		raw, err := handleManagement(mustJSON(t, pluginapi.ManagementRequest{Method: "POST", Path: managementBasePath + connectRoute, Body: body}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := decodeResult[pluginapi.ManagementResponse](t, raw)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("connect oauth status = %d body=%s", resp.StatusCode, resp.Body)
+		}
+		var out connectResponse
+		if err := json.Unmarshal(resp.Body, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// No explicit region: the portal's region from auth.login.start is used.
+	globalAuth := startOAuth(global.State, "")
+	if globalAuth.Status != "authorization_required" || !strings.HasPrefix(globalAuth.URL, "https://qoder.com/device/selectAccounts?") {
+		t.Fatalf("global oauth URL wrong: %+v", globalAuth)
+	}
+	if strings.Contains(globalAuth.URL, "&amp;") || !strings.Contains(globalAuth.URL, "client_id=e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb") || strings.Contains(globalAuth.URL, "redirect_uri=") {
+		t.Fatalf("global oauth params wrong: %s", globalAuth.URL)
+	}
+	cnAuth := startOAuth(cn.State, "")
+	if cnAuth.Status != "authorization_required" || !strings.HasPrefix(cnAuth.URL, "https://qoder.com.cn/device/selectAccounts?") {
+		t.Fatalf("cn oauth URL wrong: %+v", cnAuth)
+	}
+	if !strings.Contains(cnAuth.URL, "client_id=1c5e33e1-364d-4ce6-b02c-acaa81274a5c") || !strings.Contains(cnAuth.URL, "redirect_uri=") {
+		t.Fatalf("cn oauth params wrong: %s", cnAuth.URL)
+	}
+	// Calling connect again for the same flow is idempotent.
+	if again := startOAuth(global.State, ""); again.URL != globalAuth.URL {
+		t.Fatalf("connect oauth not idempotent: %q vs %q", again.URL, globalAuth.URL)
+	}
+}
+
+func TestResolveExecutorModelPrefixes(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+	cnCred := &qoder.Credential{AuthMethod: "pat", Region: "cn", PAT: "pat-1234567890abcdef"}
+	globalCred := &qoder.Credential{AuthMethod: "oauth", Region: "global", UID: "u-g", AccessToken: "a", RefreshToken: "r"}
+
+	if got, err := resolveExecutorModel(cnCred, "qoder/Qwen3.8-Max"); err != nil || got != "Qwen3.8-Max" {
+		t.Fatalf("cn prefixed = %q, %v", got, err)
+	}
+	if got, err := resolveExecutorModel(cnCred, "QODER/qwen3.8-max"); err != nil || got != "qwen3.8-max" {
+		t.Fatalf("cn prefixed case-insensitive = %q, %v", got, err)
+	}
+	if _, err := resolveExecutorModel(cnCred, "Qwen3.8-Max"); err == nil || pluginError(err).HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("cn unprefixed should fail while prefix enabled: %v", err)
+	}
+	if _, err := resolveExecutorModel(cnCred, "qoder-ai/qwen3.8-max"); err == nil || !strings.Contains(err.Error(), "qoder-ai/") {
+		t.Fatalf("cn credential must reject qoder-ai prefix: %v", err)
+	}
+	if _, err := resolveExecutorModel(cnCred, "qoder/"); err == nil {
+		t.Fatal("empty model after prefix accepted")
+	}
+	if got, err := resolveExecutorModel(globalCred, "qoder-ai/Qwen3.8-Max"); err != nil || got != "Qwen3.8-Max" {
+		t.Fatalf("global prefixed = %q, %v", got, err)
+	}
+	if _, err := resolveExecutorModel(globalCred, "qoder/qwen3.8-max"); err == nil {
+		t.Fatal("global credential accepted cn prefix")
+	}
+	if _, err := resolveExecutorModel(globalCred, "qwen3.8-max"); err == nil {
+		t.Fatal("global credential accepted unprefixed while prefix enabled")
+	}
+
+	// Prefixes disabled: raw names accepted, prefixed names still accepted.
+	settingsMu.Lock()
+	off := false
+	pluginSettings.CNModelPrefix = &off
+	pluginSettings.IntlModelPrefix = &off
+	settingsMu.Unlock()
+	if got, err := resolveExecutorModel(cnCred, "Qwen3.8-Max"); err != nil || got != "Qwen3.8-Max" {
+		t.Fatalf("cn unprefixed with prefix off = %q, %v", got, err)
+	}
+	if got, err := resolveExecutorModel(cnCred, "qoder/Qwen3.8-Max"); err != nil || got != "Qwen3.8-Max" {
+		t.Fatalf("cn prefixed with prefix off = %q, %v", got, err)
+	}
+	if got, err := resolveExecutorModel(globalCred, "qmodel_38max"); err != nil || got != "qmodel_38max" {
+		t.Fatalf("global unprefixed with prefix off = %q, %v", got, err)
+	}
+	if _, err := resolveExecutorModel(cnCred, "qoder-ai/qwen3.8-max"); err == nil {
+		t.Fatal("cross-region prefix accepted with prefix off")
+	}
+
+	// Only the CN prefix disabled: global still requires qoder-ai/.
+	settingsMu.Lock()
+	pluginSettings.IntlModelPrefix = nil
+	settingsMu.Unlock()
+	if _, err := resolveExecutorModel(globalCred, "qwen3.8-max"); err == nil {
+		t.Fatal("global accepted unprefixed with intl prefix default on")
 	}
 }
 
@@ -481,6 +629,15 @@ func TestPanelViewWithMockHost(t *testing.T) {
 	}
 	if len(view.Models) != 2 || view.Models[0].Accounts != 1 {
 		t.Fatalf("model aggregation wrong: %+v", view.Models)
+	}
+	if view.Models[0].ID != "Auto" || len(view.Models[0].CallNames) != 1 || view.Models[0].CallNames[0] != "qoder-ai/Auto" {
+		t.Fatalf("model call names wrong: %+v", view.Models[0])
+	}
+	if !view.Config.CNModelPrefix || !view.Config.IntlModelPrefix {
+		t.Fatalf("prefix config flags wrong: %+v", view.Config)
+	}
+	if !strings.Contains(strings.Join(view.Config.CheckinConfig, "\n"), "cn_model_prefix: true") {
+		t.Fatalf("config snippet missing prefix flags: %v", view.Config.CheckinConfig)
 	}
 	if view.Schedule.Enabled != true || view.Schedule.NextRun == "" || view.Schedule.Time != "09:00" {
 		t.Fatalf("schedule wrong: %+v", view.Schedule)
@@ -691,5 +848,88 @@ func TestConcurrentPanelCacheAccess(t *testing.T) {
 	invalidatePanelCache("a.json")
 	if got := panelCacheEntryFor(key); got == nil {
 		t.Fatal("cache entry lost after invalidation")
+	}
+}
+
+func TestModelsForAuthUsesFriendlyIDs(t *testing.T) {
+	resetPluginState(t)
+	cred := &qoder.Credential{
+		Type: "qoder", AuthMethod: "pat", Region: "cn", UID: "u-models", PAT: "pat-1234567890abcdef",
+		ModelCatalog: qoder.EncodeCatalog([]qoder.ModelEntry{
+			{Key: "qmodel_38max", Name: "Qwen3.8-Max", Credits: "2x"},
+			{Key: "jmodel", Name: "Step 5", Credits: "1x"},
+			{Key: "bare_key"},
+		}),
+	}
+	if err := qoder.NormalizeCredential(cred); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := handleMethod(pluginabi.MethodModelForAuth, mustJSON(t, pluginapi.AuthModelRequest{
+		AuthID: "a.json", StorageJSON: credentialStorage(cred), Attributes: map[string]string{"path": "a.json"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := decodeResult[pluginapi.ModelResponse](t, raw)
+	if len(resp.Models) != 3 {
+		t.Fatalf("models = %+v", resp.Models)
+	}
+	if resp.Models[0].ID != "qoder/Qwen3.8-Max" || resp.Models[0].DisplayName != "Qwen3.8-Max" || resp.Models[0].OwnedBy != "qoder" || resp.Models[0].Name != "Qwen3.8-Max" {
+		t.Fatalf("first model wrong: %+v", resp.Models[0])
+	}
+	if resp.Models[1].ID != "qoder/Step-5" || resp.Models[1].DisplayName != "Step 5" {
+		t.Fatalf("second model wrong: %+v", resp.Models[1])
+	}
+	if resp.Models[2].ID != "qoder/bare_key" || resp.Models[2].DisplayName != "bare_key" {
+		t.Fatalf("fallback model wrong: %+v", resp.Models[2])
+	}
+	if resp.AuthUpdate.Provider != "" {
+		t.Fatalf("cached catalog must not send AuthUpdate: %+v", resp.AuthUpdate)
+	}
+
+	// Global credentials expose the qoder-ai/ prefix.
+	globalCred := &qoder.Credential{
+		Type: "qoder", AuthMethod: "oauth", Region: "global", UID: "u-g", AccessToken: "acc", RefreshToken: "ref",
+		ModelCatalog: qoder.EncodeCatalog([]qoder.ModelEntry{{Key: "qmodel_38max", Name: "Qwen3.8-Max", Credits: "2x"}}),
+	}
+	if err := qoder.NormalizeCredential(globalCred); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = handleMethod(pluginabi.MethodModelForAuth, mustJSON(t, pluginapi.AuthModelRequest{
+		AuthID: "g.json", StorageJSON: credentialStorage(globalCred), Attributes: map[string]string{"path": "g.json"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalResp := decodeResult[pluginapi.ModelResponse](t, raw)
+	if len(globalResp.Models) != 1 || globalResp.Models[0].ID != "qoder-ai/Qwen3.8-Max" || globalResp.Models[0].DisplayName != "Qwen3.8-Max" {
+		t.Fatalf("global prefixed models wrong: %+v", globalResp.Models)
+	}
+
+	// Disabling a prefix exposes raw friendly IDs for that region.
+	settingsMu.Lock()
+	off := false
+	pluginSettings.CNModelPrefix = &off
+	pluginSettings.IntlModelPrefix = &off
+	settingsMu.Unlock()
+	raw, err = handleMethod(pluginabi.MethodModelForAuth, mustJSON(t, pluginapi.AuthModelRequest{
+		AuthID: "a.json", StorageJSON: credentialStorage(cred), Attributes: map[string]string{"path": "a.json"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unprefixed := decodeResult[pluginapi.ModelResponse](t, raw)
+	if unprefixed.Models[0].ID != "Qwen3.8-Max" || unprefixed.Models[1].ID != "Step-5" {
+		t.Fatalf("unprefixed models wrong: %+v", unprefixed.Models)
+	}
+	raw, err = handleMethod(pluginabi.MethodModelForAuth, mustJSON(t, pluginapi.AuthModelRequest{
+		AuthID: "g.json", StorageJSON: credentialStorage(globalCred), Attributes: map[string]string{"path": "g.json"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalUnprefixed := decodeResult[pluginapi.ModelResponse](t, raw)
+	if globalUnprefixed.Models[0].ID != "Qwen3.8-Max" {
+		t.Fatalf("global unprefixed models wrong: %+v", globalUnprefixed.Models)
 	}
 }

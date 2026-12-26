@@ -5,19 +5,20 @@
 ## 功能特性
 
 - **双区支持**：同一插件同时管理国内版（CN）与国际版（Global）凭证，接口/签名/OpenAPI token 按区域自动切换。
+- **两个 OAuth 登录入口（cpa-workbuddy 风格）**：管理中心 OAuth 页显示 **Qoder国内**（identifier `qoder`）与 **Qoder国际**（identifier `qoder-ai`）两张插件卡片；`auth.identifier` 返回 `identifiers / credential_providers / entries`，所有凭证仍归属 provider `qoder`。
 - **两种登录方式**：
-  - **浏览器授权（OAuth 设备流）**：PKCE S256 + nonce，自动轮询完成，无需手动复制回调；兼容管理中心 OAuth 页与面板内授权。
+  - **浏览器授权（OAuth 设备流）**：PKCE S256 + nonce，自动轮询完成，无需手动复制回调；两个 OAuth 卡片打开对应区域的登录页（自动锁定区域），面板内也可选择区域授权。
   - **PAT 导入**：支持单条/批量（每行一个）、`cn:` / `global:` 前缀以及 `{"pat":"...","region":"cn"}` JSON；导入时通过 jobToken 向 Qoder 校验并读取账号信息。
 - **协议兼容**：插件执行器声明 `openai` 输入/输出格式，由 CPA 内置翻译器自动兼容：
   - OpenAI Chat Completions（`/v1/chat/completions`）
   - Anthropic Messages（`/v1/messages`，Claude Code）
   - OpenAI Responses（`/v1/responses`，Codex CLI）
   - 支持流式/非流式、思考内容（`reasoning_content`）与工具调用（`tool_calls`）。
-- **动态模型目录**：首次认证/拉取模型列表时从 Qoder 获取并缓存到凭证的 `qoder_model_catalog`，面板展示模型 Key、显示名与计费倍率。
+- **动态模型目录 + 区域前缀**：拉取模型列表时从 Qoder 获取并缓存到凭证的 `qoder_model_catalog`；对外模型名直接使用 Qoder 显示名（保留大小写，显示名中的空格替换为 `-`，如 `Qwen3.8-Max` 保持 `Qwen3.8-Max`、`Step 5` 变为 `Step-5`），并默认按账号区域加前缀：国内 `qoder/Qwen3.8-Max`、国际 `qoder-ai/Qwen3.8-Max`（`cn_model_prefix` / `intl_model_prefix` 可分别关闭）。请求时兼容显示名、大小写变体与上游原始 Key。面板展示调用名、显示名、上游 Key 与计费倍率。
 - **Qoder 控制面板**（仿 WorkBuddy 控制面板布局）：
   - 概览与凭证：剩余总积分进度、凭证池状态（在线/国内/国际）、今日签到 `x / y`、下次自动签到时间；账号卡片展示区域、认证方式、套餐、标准/加购/组织额度条、重置时间、签到状态与单账号操作；支持国内/国际筛选、搜索、一键签到与刷新额度。
   - 用量与积分统计：总览指标 + 账号明细表（总额度/已用/剩余/使用率/重置时间/今日签到）。
-  - 模型与调度配置：自动签到调度状态、`config.yaml` 配置片段、已缓存模型目录。
+  - 模型与调度配置：自动签到调度状态、`config.yaml` 配置片段、已缓存模型目录（调用名 / 显示名 / 上游 Key / 倍率）。
 - **每日自动签到**：按配置的本地时间对全部未禁用凭证执行 Qoder 活动积分领取（幂等：已签账号返回「今日已签到」）；若一轮全部失败，15 分钟后自动重试；状态持久化在 CPA 认证目录的 `.qoder-panel-state.json`。
 - **签到活动接口**：`GET /sash/api/v1/me/campaigns` 读取活动，对 `CLAIMABLE` 的 `CLAIM_BENEFIT` 活动逐个 `POST .../claim`。
 - **CPA 配额卡片**：实现 `quota.identifier / quota.describe / quota.fetch / quota.reset`，可在 CPA 通用额度卡片展示剩余/已用/总额度。
@@ -66,6 +67,8 @@ plugins:
       priority: 1
       auto_checkin: true        # 是否每日自动签到，默认 true
       checkin_time: "09:00"     # 本地时间 HH:MM，默认 09:00
+      cn_model_prefix: true     # 国内模型 ID 加 qoder/ 前缀，默认 true
+      intl_model_prefix: true   # 国际模型 ID 加 qoder-ai/ 前缀，默认 true
       # login_base_url: http://127.0.0.1:8317   # 可选，见下方说明
 ```
 
@@ -79,6 +82,8 @@ plugins:
 | `login_base_url` | string | 空 | 登录链接使用的 origin（仅 scheme+host）。为空时 `auth.login.start` 返回相对路径，由管理中心按自身 origin 解析；供 EasyCLIProxyAPI 等外部客户端打开时设置，例如 `http://127.0.0.1:8317`。 |
 | `auto_checkin` | bool | `true` | 是否启用每日自动签到调度。 |
 | `checkin_time` | string | `"09:00"` | 每日自动签到时间，本地时区 `HH:MM`（24 小时制）。 |
+| `cn_model_prefix` | bool | `true` | 国内（CN）凭证的模型是否加 `qoder/` 前缀；关闭后直接暴露 `Qwen3.8-Max` 这类显示名模型名，带前缀的请求仍向后兼容。 |
+| `intl_model_prefix` | bool | `true` | 国际（Global）凭证的模型是否加 `qoder-ai/` 前缀；关闭后直接暴露显示名模型名，带前缀的请求仍向后兼容。 |
 | `enabled` / `priority` | - | - | 由 CPA 处理。 |
 
 > 配置放在 CPA 重启/重载时生效；`login_base_url` 需为 `http(s)://host[:port]`，带路径、查询串或用户信息会被忽略并记录日志。
@@ -95,9 +100,14 @@ plugins:
    PAT 在 Qoder 控制台 → 设置 → API Token 创建。
 3. **浏览器授权**：选择区域，点击「打开授权页面」，在打开的 Qoder 官方授权页完成登录；页面会自动轮询直到凭证写入 CPA（约 1.5 秒一次，最多约 2 分钟）。若浏览器拦截弹窗，可点击对话框中的备用链接。
 
-### 方式二：管理中心 OAuth 页面 / 登录页
+### 方式二：管理中心 OAuth 页面的「Qoder国内 / Qoder国际」入口
 
-`auth.login.start` 返回登录页 `/v0/resource/plugins/cpa-qoder/login?state=...`，页面内可选择「浏览器授权」或「PAT 导入」，完成后自动提交给 CPA 保存。登录页独立打开时会要求输入管理密钥（只保存在页面内存中）；从管理中心内嵌打开时自动读取已记住的密钥。
+新版 CPA 管理中心 OAuth 页会在插件分组下显示两张卡片：
+
+- **Qoder国内**：`auth.login.start` 收到 provider `qoder`，返回的登录页链接带 `region=cn`（`/v0/resource/plugins/cpa-qoder/login?state=...&region=cn`），页面自动锁定国内版。
+- **Qoder国际**：`auth.login.start` 收到 provider `qoder-ai`，登录页链接带 `region=global`，页面自动锁定国际版。
+
+登录页内仍可选择「浏览器授权」或「PAT 导入」，完成后自动提交给 CPA 保存；`auth.login.start` 响应包含 `Provider`（`qoder` / `qoder-ai`）与 `Metadata.region`，轮询由 CPA 用对应 provider 调 `auth.login.poll`。对应的管理路由为 `/v0/management/qoder-auth-url` 与 `/v0/management/qoder-ai-auth-url`。登录页独立打开时会要求输入管理密钥（只保存在页面内存中）；从管理中心内嵌打开时自动读取已记住的密钥。
 
 ### 凭证文件
 
@@ -132,7 +142,40 @@ plugins:
 
 ### 通过 CPA 使用模型
 
-模型列表通过 `model.for_auth` 按账号动态注册（使用 Qoder `model/list` 返回的 `key`），请求路由到 `qoder` provider。客户端可直接请求插件暴露的模型 ID（如 `auto`、`qwen3.5-plus` 等，以 Qoder 实际返回为准）；也兼容 `qoder/<model>` 前缀写法。模型列表与倍率可在控制面板「模型与调度配置」查看。
+模型列表通过 `model.for_auth` 按账号动态注册。对外模型名 = **区域前缀** + **Qoder 显示名**（保留原大小写；显示名中的空白替换为 `-`）：
+
+- 国内（CN）凭证：`qoder/<显示名>`，例如 `qoder/Qwen3.8-Max`
+- 国际（Global）凭证：`qoder-ai/<显示名>`，例如 `qoder-ai/Qwen3.8-Max`
+- 前缀默认开启，可分别用 `cn_model_prefix: false` / `intl_model_prefix: false` 关闭；关闭后对外直接暴露显示名（`Qwen3.8-Max`），带前缀的写法仍然兼容。
+- 区域前缀同时用于账号路由：带 `qoder/` 前缀的模型只会由国内账号承接，带 `qoder-ai/` 的只会由国际账号承接；把另一区域的前缀发给某账号会在执行器侧直接返回 `400`。
+
+| 上游 Key | 显示名称 | 国内调用名 | 国际调用名 |
+| --- | --- | --- | --- |
+| `qmodel_38max` | Qwen3.8-Max | `qoder/Qwen3.8-Max` | `qoder-ai/Qwen3.8-Max` |
+| `qfmodel` | Qwen3.8-Flash | `qoder/Qwen3.8-Flash` | `qoder-ai/Qwen3.8-Flash` |
+| `jmodel` | Step 5 | `qoder/Step-5` | `qoder-ai/Step-5` |
+| `gmodel_latest` | GLM-5.4 | `qoder/GLM-5.4` | `qoder-ai/GLM-5.4` |
+| `gfmodel` | GLM-5.3-Flash | `qoder/GLM-5.3-Flash` | `qoder-ai/GLM-5.3-Flash` |
+| `kmodel_latest` | Kimi-K3.1-Pro | `qoder/Kimi-K3.1-Pro` | `qoder-ai/Kimi-K3.1-Pro` |
+| `dmodel` | DeepSeek-V4-Pro | `qoder/DeepSeek-V4-Pro` | `qoder-ai/DeepSeek-V4-Pro` |
+| `dfmodel` | DeepSeek-Flash | `qoder/DeepSeek-Flash` | `qoder-ai/DeepSeek-Flash` |
+| `mmodel_latest` | MiniMax-M4 | `qoder/MiniMax-M4` | `qoder-ai/MiniMax-M4` |
+
+前缀之后（前缀关闭时则直接使用）以下写法均可，大小写不敏感：
+
+1. 显示名 / 调用名（推荐）：`Qwen3.8-Max`、`Step-5`（或 `Step 5`）
+2. 上游原始 Key：`qmodel_38max`、`jmodel`
+
+执行器按凭证区域校验并去掉自身前缀（跨区前缀或空模型名返回 `400`），再用凭证缓存的 `qoder_model_catalog`（字段为空时自动实时拉取一次）把显示名/Key 反查回 Qoder 上游 Key 发请求；若两个模型显示名重复，后一个自动回退为上游 Key 以保证唯一。响应中的 `model` 字段回显去掉区域前缀后的请求模型名。模型调用名、显示名、上游 Key 与倍率可在控制面板「模型与调度配置」查看。
+
+调用示例（国际账号）：
+
+```bash
+curl http://127.0.0.1:8317/v1/chat/completions \
+  -H "Authorization: Bearer $CPA_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qoder-ai/Qwen3.8-Max","messages":[{"role":"user","content":"你好"}],"stream":false}'
+```
 
 ## Qoder 控制面板
 
@@ -141,7 +184,7 @@ plugins:
 | 路由 | 鉴权 | 说明 |
 | --- | --- | --- |
 | `GET /v0/resource/plugins/cpa-qoder/panel` | 无（静态壳） | 控制面板单页应用（CSP 哈希校验，仅允许自身脚本与同源请求）。 |
-| `GET /v0/resource/plugins/cpa-qoder/login` | 无（静态壳） | 登录页（接受 `?state=`），供管理中心 OAuth 卡片或面板发起登录。 |
+| `GET /v0/resource/plugins/cpa-qoder/login` | 无（静态壳） | 登录页（接受 `?state=` 与可选的 `?region=cn|global`，带 region 时自动锁定区域），供管理中心 OAuth 卡片（Qoder国内 / Qoder国际）或面板发起登录。 |
 | `GET /v0/management/plugins/qoder/view` | 管理密钥 | 控制面板数据 JSON。参数：`refresh=all|<auth_index>|<file_name>` 强制刷新额度与签到探测（5 秒内节流）；`probe=0` 跳过签到状态探测；默认读 60 秒缓存。 |
 | `POST /v0/management/plugins/qoder/checkin` | 管理密钥 | 立即签到。Body：`{"all":true}` 或 `{"auth_index":"..."}` / `{"file_name":"..."}`。 |
 | `POST /v0/management/plugins/qoder/connect` | 管理密钥 | 登录提交：`{"state","method":"oauth|pat","region":"cn|global","pat":"..."}`。OAuth 返回 `{"status":"authorization_required","url":"..."}`；PAT 校验通过后返回 `{"status":"connected"}`。 |
@@ -195,7 +238,7 @@ go vet ./...
 - 协议层测试：自定义 base64 往返、签名/载荷、错误分类与脱敏、流标记与错误帧解析、活动解析。
 - 业务层测试：请求体构建、流式帧转换、非流式聚合、凭证规范化与文件名、模型目录/倍率。
 - 集成测试：本地 `httptest` 模拟 Qoder（COSY 编码请求、jobToken、额度、模型列表、签到领取、SSE 对话流、全球区 OpenAPI token 与 10605 忙错误映射）。
-- 插件层测试：注册能力/路由、配置解析、auth.parse、登录流程状态、面板视图与缓存、签到状态/调度、Shell CSP 哈希与 `node --check` 内联 JS 语法（未安装 node 时跳过）。
+- 插件层测试：注册能力/路由、多入口 `auth.identifier`（Qoder国内/Qoder国际）、登录流程状态与区域回退、模型前缀与跨区拒绝、`model.for_auth` 友好名+前缀输出、配置解析、auth.parse、面板视图与缓存（含调用名与配置片段）、签到状态/调度、Shell CSP 哈希、`node --check` 语法与 stub DOM / 模拟宿主转义的登录/OAuth 流程测试（未安装 node 时跳过）。
 
 ## 发布流程
 

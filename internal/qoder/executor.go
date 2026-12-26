@@ -28,13 +28,19 @@ func Execute(ctx context.Context, mgr *Manager, cred *Credential, model string, 
 	if err := b.EnsureFresh(ctx); err != nil {
 		return nil, err
 	}
-	model = TrimModelPrefix(model)
-	plain := BuildChatBody(body, model)
+	requested := TrimModelPrefix(model)
+	catalog := ParseCatalog(cred.ModelCatalog)
+	if len(catalog) == 0 {
+		if fetched, fetchErr := FetchModels(ctx, mgr, cred, proxyURL); fetchErr == nil {
+			catalog = fetched
+		}
+	}
+	plain := BuildChatBody(body, ResolveModel(requested, catalog))
 	raw, err := json.Marshal(plain)
 	if err != nil {
 		return nil, err
 	}
-	acc := NewAccumulator(model)
+	acc := NewAccumulator(requested)
 	err = qauth.OpenStreamLines(ctx, b.Session(), qauth.ChatURL(b.region), raw, nil, b.proxyURL, func(line string) error {
 		frame, done, ferr := ParseUpstreamLine(line)
 		if ferr != nil {
@@ -72,8 +78,14 @@ func ExecuteStream(ctx context.Context, mgr *Manager, cred *Credential, model st
 	if err := b.EnsureFresh(ctx); err != nil {
 		return nil, err
 	}
-	model = TrimModelPrefix(model)
-	plain := BuildChatBody(body, model)
+	requested := TrimModelPrefix(model)
+	catalog := ParseCatalog(cred.ModelCatalog)
+	if len(catalog) == 0 {
+		if fetched, fetchErr := FetchModels(ctx, mgr, cred, proxyURL); fetchErr == nil {
+			catalog = fetched
+		}
+	}
+	plain := BuildChatBody(body, ResolveModel(requested, catalog))
 	raw, err := json.Marshal(plain)
 	if err != nil {
 		return nil, err
@@ -81,7 +93,7 @@ func ExecuteStream(ctx context.Context, mgr *Manager, cred *Credential, model st
 	out := make(chan StreamChunk, 16)
 	go func() {
 		defer close(out)
-		encoder := newStreamEncoder(model)
+		encoder := newStreamEncoder(requested)
 		sent := false
 		err := qauth.OpenStreamLines(ctx, b.Session(), qauth.ChatURL(b.region), raw, nil, b.proxyURL, func(line string) error {
 			frame, done, ferr := ParseUpstreamLine(line)

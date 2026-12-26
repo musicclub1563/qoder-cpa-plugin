@@ -32,6 +32,7 @@ const (
 type loginFlow struct {
 	ExpiresAt time.Time
 	Region    string
+	Provider  string // "qoder" (CN) or "qoder-ai" (international)
 	Method    string // "oauth" | "pat"
 	Ticket    *qauth.DeviceFlowTicket
 	Completed *qoder.Credential
@@ -41,6 +42,18 @@ type loginFlow struct {
 	Polling   bool
 }
 
+// authProviderRegion maps a login provider identifier to its Qoder region.
+// "qoder" is the domestic portal, "qoder-ai" the international one; legacy or
+// empty values default to the domestic portal.
+func authProviderRegion(provider string) (region, identifier string) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "qoder-ai", "qoder-intl", "qoder-international", "qoder-global":
+		return "global", "qoder-ai"
+	default:
+		return "cn", "qoder"
+	}
+}
+
 var credentialLocks sync.Map
 
 func credentialLock(key string) *sync.Mutex {
@@ -48,8 +61,8 @@ func credentialLock(key string) *sync.Mutex {
 	return actual.(*sync.Mutex)
 }
 
-func loginLink(state string) string {
-	path := resourceBasePath + loginResourcePath + "?state=" + url.QueryEscape(state)
+func loginLink(state, region string) string {
+	path := resourceBasePath + loginResourcePath + "?state=" + url.QueryEscape(state) + "&region=" + url.QueryEscape(qoder.NormalizeRegion(region))
 	if base := currentLoginBaseURL(); base != "" {
 		return base + path
 	}
@@ -520,15 +533,17 @@ func handleLoginStart(raw []byte) ([]byte, error) {
 	}
 	state := hex.EncodeToString(stateBytes)
 	expiresAt := time.Now().UTC().Add(loginFlowLifetime)
+	region, identifier := authProviderRegion(req.Provider)
 	loginFlowsMu.Lock()
 	cleanupLoginFlowsLocked(time.Now().UTC())
-	loginFlows[state] = &loginFlow{ExpiresAt: expiresAt}
+	loginFlows[state] = &loginFlow{ExpiresAt: expiresAt, Region: region, Provider: identifier}
 	loginFlowsMu.Unlock()
 	return okEnvelope(pluginapi.AuthLoginStartResponse{
-		Provider:  providerName,
-		URL:       loginLink(state),
+		Provider:  identifier,
+		URL:       loginLink(state, region),
 		State:     state,
 		ExpiresAt: expiresAt,
+		Metadata:  map[string]any{"region": region, "portal": identifier},
 	})
 }
 
@@ -666,7 +681,7 @@ func handleModelsForAuth(raw []byte) ([]byte, error) {
 	}
 	applyHostOwnedSettings(cred, req.Metadata, req.Attributes)
 	if cached := qoder.ParseCatalog(cred.ModelCatalog); len(cached) > 0 {
-		return okEnvelope(pluginapi.ModelResponse{Provider: providerName, Models: modelInfos(cached)})
+		return okEnvelope(pluginapi.ModelResponse{Provider: providerName, Models: modelInfos(cached, cred.Region)})
 	}
 	lock := credentialLock("models:" + defaultString(req.AuthID, cred.UID))
 	lock.Lock()
@@ -679,22 +694,25 @@ func handleModelsForAuth(raw []byte) ([]byte, error) {
 	}
 	cred.ModelCatalog = qoder.EncodeCatalog(entries)
 	update := authDataForHostUpdate(cred, req.Attributes, req.AuthID)
-	return okEnvelope(pluginapi.ModelResponse{Provider: providerName, Models: modelInfos(entries), AuthUpdate: update})
+	return okEnvelope(pluginapi.ModelResponse{Provider: providerName, Models: modelInfos(entries, cred.Region), AuthUpdate: update})
 }
 
-func modelInfos(entries []qoder.ModelEntry) []pluginapi.ModelInfo {
+func modelInfos(entries []qoder.ModelEntry, region string) []pluginapi.ModelInfo {
 	out := make([]pluginapi.ModelInfo, 0, len(entries))
-	for _, entry := range entries {
+	ids := qoder.ModelIDs(entries)
+	prefix := modelPrefixForRegion(region)
+	for i, entry := range entries {
 		name := strings.TrimSpace(entry.Name)
 		if name == "" {
 			name = entry.Key
 		}
+		friendly := ids[i]
 		out = append(out, pluginapi.ModelInfo{
-			ID:          entry.Key,
+			ID:          prefix + friendly,
 			Object:      "model",
 			OwnedBy:     providerName,
 			Type:        "chat",
-			Name:        entry.Key,
+			Name:        friendly,
 			DisplayName: name,
 		})
 	}

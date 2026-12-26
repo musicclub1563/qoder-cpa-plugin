@@ -308,9 +308,9 @@ const panelBodyTemplate = `<div class="wrap">
     </div>
     <div class="panel">
       <h3>已缓存模型目录</h3>
-      <p class="hint" style="margin:0 0 10px">模型目录来自各账号凭证缓存的实时目录（认证时或首次模型列表请求时获取）。倍率越高，单次调用消耗积分越多。</p>
+      <p class="hint" style="margin:0 0 10px">模型目录来自各账号凭证缓存的实时目录。调用名默认按账号区域带前缀：国内 <code>qoder/…</code>、国际 <code>qoder-ai/…</code>（可在 config.yaml 通过 <code>cn_model_prefix</code> / <code>intl_model_prefix</code> 关闭）。前缀后直接使用 Qoder 显示名（如 <code>Qwen3.8-Max</code>；显示名中的空格替换为 <code>-</code>，如 <code>Step-5</code>），也兼容原始显示名与上游 Key（如 <code>qmodel_38max</code>），大小写不敏感。倍率越高，单次调用消耗积分越多。</p>
       <div class="table-wrap"><table id="modelsTable">
-        <thead><tr><th>模型 Key</th><th>显示名称</th><th>计费倍率</th><th>区域</th><th class="num">账号数</th></tr></thead>
+        <thead><tr><th>模型名（调用名）</th><th>显示名称</th><th>上游 Key</th><th>计费倍率</th><th>区域</th><th class="num">账号数</th></tr></thead>
         <tbody></tbody>
       </table></div>
       <div class="empty" id="modelsEmpty" hidden style="margin-top:10px">暂无缓存的模型目录。</div>
@@ -782,8 +782,11 @@ const panelScriptTemplate = `
   function renderModels(view) {
     var s = view.schedule || {};
     var cfg = view.config || {};
+    var cnPrefixText = cfg.cn_model_prefix === false ? '关闭' : 'qoder/';
+    var intlPrefixText = cfg.intl_model_prefix === false ? '关闭' : 'qoder-ai/';
     var kv = [
       ['自动签到', s.enabled ? '已开启' : '已关闭', s.enabled ? ('每日 ' + (s.time || '09:00') + ' 自动执行') : 'plugins.configs 中开启 auto_checkin'],
+      ['模型区域前缀', '国内 ' + cnPrefixText + ' · 国际 ' + intlPrefixText, '关闭前缀后可直接用模型名调用（带前缀写法仍兼容）'],
       ['下次执行', s.next_run_text || '—', s.next_run ? s.next_run : '未排程'],
       ['上次执行', s.last_run_text || '—', s.last_run ? ('成功 ' + (s.last_auto_ok || 0) + ' / ' + (s.last_auto_total || 0)) : '本次启动后尚未执行'],
       ['签到状态文件', cfg.state_file ? cfg.state_file.split(/[\\/]/).pop() : '—', cfg.state_file || '']
@@ -795,7 +798,10 @@ const panelScriptTemplate = `
     var models = view.models || [];
     $('modelsEmpty').hidden = models.length > 0;
     var rows = models.map(function (m) {
-      return '<tr><td><code>' + esc(m.key) + '</code></td><td>' + esc(m.name || m.key) + '</td><td>' + esc(m.credits || '—') + '</td>' +
+      var names = (m.call_names && m.call_names.length) ? m.call_names : [m.id || m.key];
+      var nameHtml = names.map(function (n) { return '<code>' + esc(n) + '</code>'; }).join('<br>');
+      return '<tr><td>' + nameHtml + '</td><td>' + esc(m.name || m.id || m.key) + '</td>' +
+        '<td class="muted"><code>' + esc(m.key) + '</code></td><td>' + esc(m.credits || '—') + '</td>' +
         '<td>' + (m.regions || []).map(function (r) { return r === 'global' ? '国际' : '国内'; }).join(' / ') + '</td>' +
         '<td class="num">' + (m.accounts || 0) + '</td></tr>';
     }).join('');

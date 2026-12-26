@@ -162,6 +162,22 @@ type identifierResponse struct {
 	Identifier string `json:"identifier"`
 }
 
+// authIdentifierResponse follows the multi-portal auth.identifier contract used
+// by plugins such as cpa-workbuddy: one plugin exposes several OAuth entries
+// (here Qoder国内 / Qoder国际) while every credential still belongs to the one
+// credential/model provider "qoder".
+type authIdentifierResponse struct {
+	Identifier          string                `json:"identifier"`
+	Identifiers         []string              `json:"identifiers,omitempty"`
+	CredentialProviders []string              `json:"credential_providers,omitempty"`
+	Entries             []authIdentifierEntry `json:"entries,omitempty"`
+}
+
+type authIdentifierEntry struct {
+	Identifier string `json:"identifier"`
+	Name       string `json:"name"`
+}
+
 type managementRegistrationResponse struct {
 	Routes    []pluginapi.ManagementRoute `json:"routes,omitempty"`
 	Resources []pluginapi.ResourceRoute   `json:"resources,omitempty"`
@@ -252,7 +268,17 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(pluginapi.ModelResponse{Provider: providerName})
 	case pluginabi.MethodModelForAuth:
 		return handleModelsForAuth(request)
-	case pluginabi.MethodAuthIdentifier, pluginabi.MethodExecutorIdentifier, methodQuotaIdentifier:
+	case pluginabi.MethodAuthIdentifier:
+		return okEnvelope(authIdentifierResponse{
+			Identifier:          providerName,
+			Identifiers:         []string{"qoder", "qoder-ai"},
+			CredentialProviders: []string{providerName},
+			Entries: []authIdentifierEntry{
+				{Identifier: "qoder", Name: "Qoder国内"},
+				{Identifier: "qoder-ai", Name: "Qoder国际"},
+			},
+		})
+	case pluginabi.MethodExecutorIdentifier, methodQuotaIdentifier:
 		return okEnvelope(identifierResponse{Identifier: providerName})
 	case pluginabi.MethodAuthParse:
 		return handleParseAuth(request)
@@ -502,6 +528,40 @@ func executorInput(req pluginapi.ExecutorRequest) ([]byte, string) {
 	return body, model
 }
 
+// resolveExecutorModel strips the region prefix that the model catalog exposes
+// (qoder/ for CN credentials, qoder-ai/ for international credentials) and
+// returns the model name qoder.ResolveModel understands. A request carrying the
+// other region's prefix is rejected. When the region prefix is disabled in the
+// settings, unprefixed names are accepted while prefixed names stay supported.
+func resolveExecutorModel(cred *qoder.Credential, rawModel string) (string, error) {
+	trimmed := strings.TrimSpace(rawModel)
+	region := qoder.NormalizeRegion(cred.Region)
+	settings := currentSettings()
+	ownPrefix, otherPrefix, regionLabel := "qoder/", "qoder-ai/", "国内"
+	ownEnabled := settings.cnModelPrefixEnabled()
+	prefixKey := "cn_model_prefix"
+	if region == "global" {
+		ownPrefix, otherPrefix, regionLabel = "qoder-ai/", "qoder/", "国际"
+		ownEnabled = settings.intlModelPrefixEnabled()
+		prefixKey = "intl_model_prefix"
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, strings.ToLower(otherPrefix)) {
+		return "", pluginStatusError{status: http.StatusBadRequest, message: fmt.Sprintf("模型 %q 属于 Qoder 另一区域的模型，%s账号请使用前缀 %s", trimmed, regionLabel, ownPrefix)}
+	}
+	if strings.HasPrefix(lower, strings.ToLower(ownPrefix)) {
+		rest := strings.TrimSpace(trimmed[len(ownPrefix):])
+		if rest == "" {
+			return "", pluginStatusError{status: http.StatusBadRequest, message: fmt.Sprintf("模型名缺少前缀 %s 后的具体模型", ownPrefix)}
+		}
+		return rest, nil
+	}
+	if !ownEnabled {
+		return trimmed, nil
+	}
+	return "", pluginStatusError{status: http.StatusBadRequest, message: fmt.Sprintf("Qoder %s模型需使用前缀 %s（如 %s<模型名>），或在 config.yaml 关闭 plugins.configs.%s.%s", regionLabel, ownPrefix, ownPrefix, pluginID, prefixKey)}
+}
+
 func handleExecute(raw []byte) ([]byte, error) {
 	var req pluginapi.ExecutorRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -512,6 +572,10 @@ func handleExecute(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	body, model := executorInput(req)
+	model, err = resolveExecutorModel(cred, model)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	payload, err := qoder.Execute(ctx, execManager, cred, model, body, requestProxyURL(req, cred))
@@ -534,6 +598,10 @@ func handleExecuteStream(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	body, model := executorInput(req.ExecutorRequest)
+	model, err = resolveExecutorModel(cred, model)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	chunks, err := qoder.ExecuteStream(ctx, execManager, cred, model, body, requestProxyURL(req.ExecutorRequest, cred))
 	if err != nil {

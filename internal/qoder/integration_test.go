@@ -78,6 +78,7 @@ func newFakeQoderServer(t *testing.T) (*httptest.Server, *fakeQoder) {
 			writeJSON(w, map[string]any{"chat": []any{
 				map[string]any{"key": "auto", "display_name": "Auto", "price_factor": 1},
 				map[string]any{"key": "qwen3.5-plus", "display_name": "Qwen3.5 Plus", "price_factor": 0.5, "is_free": true},
+				map[string]any{"key": "qmodel_38max", "display_name": "Qwen3.8-Max", "price_factor": 2},
 			}})
 		case r.URL.Path == "/sash/api/v1/me/campaigns":
 			fake.handleCampaigns(t, w, r)
@@ -282,9 +283,16 @@ func TestIntegrationPATFlows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
-	if len(models) != 2 || models[1].Key != "qwen3.5-plus" || models[1].Credits != "0.5x" || models[0].Credits != "1x" {
+	if len(models) != 3 || models[1].Key != "qwen3.5-plus" || models[1].Credits != "0.5x" || models[0].Credits != "1x" {
 		t.Fatalf("models wrong: %+v", models)
 	}
+	if models[2].Key != "qmodel_38max" || models[2].Name != "Qwen3.8-Max" || models[2].Credits != "2x" {
+		t.Fatalf("display-name model entry wrong: %+v", models[2])
+	}
+	if ids := ModelIDs(models); ids[0] != "Auto" || ids[1] != "Qwen3.5-Plus" || ids[2] != "Qwen3.8-Max" {
+		t.Fatalf("friendly model IDs wrong: %+v", ids)
+	}
+	cred.ModelCatalog = EncodeCatalog(models)
 
 	openAIReq := []byte(`{"model":"qoder/qwen3.5-plus","messages":[{"role":"system","content":"sys"},{"role":"user","content":"say hi"}],"max_tokens":128}`)
 	payload, err := Execute(ctx, mgr, cred, "qoder/qwen3.5-plus", openAIReq, "")
@@ -319,7 +327,29 @@ func TestIntegrationPATFlows(t *testing.T) {
 		t.Fatalf("upstream max_tokens wrong: %v", params)
 	}
 
-	chunks, err := ExecuteStream(ctx, mgr, cred, "qwen3.5-plus", openAIReq, "")
+	// Friendly display-name IDs are accepted as well as raw keys.
+	for _, asked := range []string{"Qwen3.8-Max", "qwen3.8-max", "qoder/Qwen3.8-Max", "qmodel_38max"} {
+		friendlyPayload, err := Execute(ctx, mgr, cred, asked, openAIReq, "")
+		if err != nil {
+			t.Fatalf("Execute(%q): %v", asked, err)
+		}
+		var friendlyCompletion map[string]any
+		if err := json.Unmarshal(friendlyPayload, &friendlyCompletion); err != nil {
+			t.Fatalf("Execute(%q) output not JSON: %v", asked, err)
+		}
+		fake.mu.Lock()
+		lastBody := fake.lastChat
+		fake.mu.Unlock()
+		if lastBody["model_config"].(map[string]any)["key"] != "qmodel_38max" {
+			t.Fatalf("Execute(%q) upstream key = %v, want qmodel_38max", asked, lastBody["model_config"])
+		}
+		wantEcho := TrimModelPrefix(asked)
+		if friendlyCompletion["model"] != wantEcho {
+			t.Fatalf("Execute(%q) echoed model = %v, want %v", asked, friendlyCompletion["model"], wantEcho)
+		}
+	}
+
+	chunks, err := ExecuteStream(ctx, mgr, cred, "Qwen3.8-Max", openAIReq, "")
 	if err != nil {
 		t.Fatalf("ExecuteStream: %v", err)
 	}
@@ -362,6 +392,15 @@ func TestIntegrationPATFlows(t *testing.T) {
 	firstDelta := streamed[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
 	if firstDelta["role"] != "assistant" {
 		t.Fatalf("first delta missing role: %+v", firstDelta)
+	}
+	if streamed[0]["model"] != "Qwen3.8-Max" {
+		t.Fatalf("stream echoed model = %v, want Qwen3.8-Max", streamed[0]["model"])
+	}
+	fake.mu.Lock()
+	streamedBody := fake.lastChat
+	fake.mu.Unlock()
+	if streamedBody["model_config"].(map[string]any)["key"] != "qmodel_38max" {
+		t.Fatalf("stream upstream key = %v, want qmodel_38max", streamedBody["model_config"])
 	}
 }
 
