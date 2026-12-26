@@ -352,20 +352,29 @@ func TestLoginStartAndConnectValidation(t *testing.T) {
 	if resp.Provider != "qoder" || resp.State == "" || resp.URL == "" {
 		t.Fatalf("login start response wrong: %+v", resp)
 	}
-	if !strings.HasPrefix(resp.URL, "http://127.0.0.1:8317/v0/resource/plugins/cpa-qoder/login?state=") {
-		t.Fatalf("login URL = %q", resp.URL)
+	// The OAuth portal gets the Qoder authorization URL directly: no
+	// intermediate plugin login page.
+	if !strings.HasPrefix(resp.URL, "https://qoder.com.cn/device/selectAccounts?") || !strings.Contains(resp.URL, "client_id=1c5e33e1-364d-4ce6-b02c-acaa81274a5c") || !strings.Contains(resp.URL, "challenge_method=S256") {
+		t.Fatalf("login URL should be the Qoder device URL, got %q", resp.URL)
 	}
 	loginFlowsMu.Lock()
 	flow := loginFlows[resp.State]
 	loginFlowsMu.Unlock()
-	if flow == nil || flow.ExpiresAt.Before(time.Now()) || flow.Region != "cn" || flow.Provider != "qoder" {
+	if flow == nil || flow.ExpiresAt.Before(time.Now()) || flow.Region != "cn" || flow.Provider != "qoder" || flow.Ticket == nil || flow.Method != "oauth" {
 		t.Fatalf("login flow not stored: %+v", flow)
 	}
-	if !strings.Contains(resp.URL, "region=cn") || resp.Metadata["region"] != "cn" {
+	if resp.Metadata["region"] != "cn" || !strings.Contains(resp.URL, "redirect_uri=") {
 		t.Fatalf("cn portal metadata/url wrong: %+v", resp)
 	}
-	// Polling before a method is chosen stays pending.
-	pollResp := decodeResult[pluginapi.AuthLoginPollResponse](t, mustHandle(t, pluginabi.MethodAuthLoginPoll, []byte(`{"state":"`+resp.State+`"}`)))
+	if page, _ := resp.Metadata["login_page"].(string); !strings.HasPrefix(page, "http://127.0.0.1:8317/v0/resource/plugins/cpa-qoder/login?state=") {
+		t.Fatalf("fallback login page link wrong: %q", page)
+	}
+	// A flow that has no ticket (manual PAT page) polls as pending without
+	// contacting Qoder.
+	loginFlowsMu.Lock()
+	loginFlows["pending-no-ticket"] = &loginFlow{ExpiresAt: time.Now().UTC().Add(time.Minute)}
+	loginFlowsMu.Unlock()
+	pollResp := decodeResult[pluginapi.AuthLoginPollResponse](t, mustHandle(t, pluginabi.MethodAuthLoginPoll, []byte(`{"state":"pending-no-ticket"}`)))
 	if pollResp.Status != pluginapi.AuthLoginStatusPending {
 		t.Fatalf("poll status = %v", pollResp.Status)
 	}
@@ -415,20 +424,20 @@ func TestLoginStartPortalsAndOAuthRegionFallback(t *testing.T) {
 
 	cn := decodeResult[pluginapi.AuthLoginStartResponse](t, mustHandle(t, pluginabi.MethodAuthLoginStart, []byte(`{"provider":"qoder"}`)))
 	global := decodeResult[pluginapi.AuthLoginStartResponse](t, mustHandle(t, pluginabi.MethodAuthLoginStart, []byte(`{"provider":"qoder-ai"}`)))
-	if cn.Provider != "qoder" || !strings.Contains(cn.URL, "region=cn") {
+	if cn.Provider != "qoder" || !strings.HasPrefix(cn.URL, "https://qoder.com.cn/device/selectAccounts?") || cn.Metadata["region"] != "cn" {
 		t.Fatalf("cn login start wrong: %+v", cn)
 	}
-	if global.Provider != "qoder-ai" || !strings.Contains(global.URL, "region=global") || global.Metadata["region"] != "global" {
+	if global.Provider != "qoder-ai" || !strings.HasPrefix(global.URL, "https://qoder.com/device/selectAccounts?") || global.Metadata["region"] != "global" {
 		t.Fatalf("global login start wrong: %+v", global)
 	}
 	loginFlowsMu.Lock()
 	globalFlow := loginFlows[global.State]
 	cnFlow := loginFlows[cn.State]
 	loginFlowsMu.Unlock()
-	if globalFlow == nil || globalFlow.Region != "global" || globalFlow.Provider != "qoder-ai" {
+	if globalFlow == nil || globalFlow.Region != "global" || globalFlow.Provider != "qoder-ai" || globalFlow.Ticket == nil {
 		t.Fatalf("global flow wrong: %+v", globalFlow)
 	}
-	if cnFlow == nil || cnFlow.Region != "cn" || cnFlow.Provider != "qoder" {
+	if cnFlow == nil || cnFlow.Region != "cn" || cnFlow.Provider != "qoder" || cnFlow.Ticket == nil {
 		t.Fatalf("cn flow wrong: %+v", cnFlow)
 	}
 
@@ -465,9 +474,17 @@ func TestLoginStartPortalsAndOAuthRegionFallback(t *testing.T) {
 	if !strings.Contains(cnAuth.URL, "client_id=1c5e33e1-364d-4ce6-b02c-acaa81274a5c") || !strings.Contains(cnAuth.URL, "redirect_uri=") {
 		t.Fatalf("cn oauth params wrong: %s", cnAuth.URL)
 	}
+	// The portal already handed out this exact URL from auth.login.start.
+	if globalAuth.URL != global.URL || cnAuth.URL != cn.URL {
+		t.Fatalf("connect did not reuse portal ticket: %q vs %q / %q vs %q", globalAuth.URL, global.URL, cnAuth.URL, cn.URL)
+	}
 	// Calling connect again for the same flow is idempotent.
 	if again := startOAuth(global.State, ""); again.URL != globalAuth.URL {
 		t.Fatalf("connect oauth not idempotent: %q vs %q", again.URL, globalAuth.URL)
+	}
+	// Asking the panel dialog for the other region replaces the portal ticket.
+	if switched := startOAuth(global.State, "cn"); !strings.HasPrefix(switched.URL, "https://qoder.com.cn/device/selectAccounts?") {
+		t.Fatalf("region switch did not regenerate ticket: %q", switched.URL)
 	}
 }
 

@@ -929,8 +929,9 @@ const panelScriptTemplate = `
   });
   $('patClear').addEventListener('click', function () { $('patInput').value = ''; });
 
-  function startAuthSession() {
-    return hostRequest('qoder-auth-url', { method: 'GET' }).then(function (data) {
+  function startAuthSession(region) {
+    var route = (region === 'global') ? 'qoder-ai-auth-url' : 'qoder-auth-url';
+    return hostRequest(route, { method: 'GET' }).then(function (data) {
       if (!data || data.status !== 'ok' || !data.state) throw { message: '无法发起登录会话' };
       return data;
     });
@@ -975,7 +976,7 @@ const panelScriptTemplate = `
     lines.forEach(function (line, idx) {
       chain = chain.then(function () {
         setAddStatus('正在校验第 ' + (idx + 1) + ' / ' + lines.length + ' 个 PAT…', '');
-        return startAuthSession().then(function (session) {
+        return startAuthSession(region).then(function (session) {
           return apiRequest('connect', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ state: session.state, method: 'pat', pat: line, region: region })
@@ -1011,7 +1012,7 @@ const panelScriptTemplate = `
     stopPolling();
     setBusy(btn, true, '发起授权…');
     var currentState = '';
-    startAuthSession().then(function (session) {
+    startAuthSession(region).then(function (session) {
       currentState = session.state;
       return apiRequest('connect', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },

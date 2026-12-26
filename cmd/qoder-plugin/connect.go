@@ -176,19 +176,20 @@ func connectOAuth(state, rawRegion string) ([]byte, error) {
 		loginFlowsMu.Unlock()
 		return connectError(http.StatusBadRequest, "Qoder sign-in state was not found")
 	}
-	if flow.Ticket != nil {
+	regionName := strings.TrimSpace(rawRegion)
+	if regionName == "" {
+		regionName = flow.Region
+	}
+	region := qauth.RegionByName(regionName)
+	// auth.login.start already created the ticket for its portal; reuse it when
+	// the requested region matches so a browser that opened the first URL keeps
+	// waiting on the same ticket.
+	if flow.Ticket != nil && qauth.NormalizeRegion(flow.Region) == region.Name {
 		urlStr := flow.Ticket.URL
 		loginFlowsMu.Unlock()
 		return connectJSON(http.StatusOK, connectResponse{Status: "authorization_required", URL: urlStr})
 	}
-	regionName := strings.TrimSpace(rawRegion)
-	if regionName == "" {
-		// The login page opened from an OAuth portal (Qoder国内 / Qoder国际)
-		// carries the region in the flow; the panel dialog always sends one.
-		regionName = flow.Region
-	}
 	loginFlowsMu.Unlock()
-	region := qauth.RegionByName(regionName)
 
 	ticket, err := qauth.StartDeviceFlow(region.Name)
 	if err != nil {

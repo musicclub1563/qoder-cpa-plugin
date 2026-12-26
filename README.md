@@ -7,7 +7,7 @@
 - **双区支持**：同一插件同时管理国内版（CN）与国际版（Global）凭证，接口/签名/OpenAPI token 按区域自动切换。
 - **两个 OAuth 登录入口（cpa-workbuddy 风格）**：管理中心 OAuth 页显示 **Qoder国内**（identifier `qoder`）与 **Qoder国际**（identifier `qoder-ai`）两张插件卡片；`auth.identifier` 返回 `identifiers / credential_providers / entries`，所有凭证仍归属 provider `qoder`。
 - **两种登录方式**：
-  - **浏览器授权（OAuth 设备流）**：PKCE S256 + nonce，自动轮询完成，无需手动复制回调；两个 OAuth 卡片打开对应区域的登录页（自动锁定区域），面板内也可选择区域授权。
+  - **浏览器授权（OAuth 设备流）**：PKCE S256 + nonce，自动轮询完成，无需手动复制回调；点击 **Qoder国内 / Qoder国际** 卡片时 `auth.login.start` 直接返回 Qoder 官方授权链接（`qoder.com.cn` / `qoder.com`），浏览器直接进入 Qoder 授权页，不经过任何插件中转页；面板内也可选择区域授权。
   - **PAT 导入**：支持单条/批量（每行一个）、`cn:` / `global:` 前缀以及 `{"pat":"...","region":"cn"}` JSON；导入时通过 jobToken 向 Qoder 校验并读取账号信息。
 - **协议兼容**：插件执行器声明 `openai` 输入/输出格式，由 CPA 内置翻译器自动兼容：
   - OpenAI Chat Completions（`/v1/chat/completions`）
@@ -79,7 +79,7 @@ plugins:
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `login_base_url` | string | 空 | 登录链接使用的 origin（仅 scheme+host）。为空时 `auth.login.start` 返回相对路径，由管理中心按自身 origin 解析；供 EasyCLIProxyAPI 等外部客户端打开时设置，例如 `http://127.0.0.1:8317`。 |
+| `login_base_url` | string | 空 | 插件登录页（`/v0/resource/plugins/cpa-qoder/login`，手动兜底/PAT 登录用）链接使用的 origin（仅 scheme+host）。为空时返回相对路径，由管理中心按自身 origin 解析；供 EasyCLIProxyAPI 等外部客户端打开时设置，例如 `http://127.0.0.1:8317`。OAuth 卡片返回的是 Qoder 官方完整链接，不受此项影响。 |
 | `auto_checkin` | bool | `true` | 是否启用每日自动签到调度。 |
 | `checkin_time` | string | `"09:00"` | 每日自动签到时间，本地时区 `HH:MM`（24 小时制）。 |
 | `cn_model_prefix` | bool | `true` | 国内（CN）凭证的模型是否加 `qoder/` 前缀；关闭后直接暴露 `Qwen3.8-Max` 这类显示名模型名，带前缀的请求仍向后兼容。 |
@@ -100,14 +100,16 @@ plugins:
    PAT 在 Qoder 控制台 → 设置 → API Token 创建。
 3. **浏览器授权**：选择区域，点击「打开授权页面」，在打开的 Qoder 官方授权页完成登录；页面会自动轮询直到凭证写入 CPA（约 1.5 秒一次，最多约 2 分钟）。若浏览器拦截弹窗，可点击对话框中的备用链接。
 
-### 方式二：管理中心 OAuth 页面的「Qoder国内 / Qoder国际」入口
+### 方式二：管理中心 OAuth 页面的「Qoder国内 / Qoder国际」入口（直接跳 Qoder）
 
 新版 CPA 管理中心 OAuth 页会在插件分组下显示两张卡片：
 
-- **Qoder国内**：`auth.login.start` 收到 provider `qoder`，返回的登录页链接带 `region=cn`（`/v0/resource/plugins/cpa-qoder/login?state=...&region=cn`），页面自动锁定国内版。
-- **Qoder国际**：`auth.login.start` 收到 provider `qoder-ai`，登录页链接带 `region=global`，页面自动锁定国际版。
+- **Qoder国内**：`auth.login.start` 收到 provider `qoder`，立即生成国内版设备授权 ticket，并**直接返回 Qoder 官方授权链接**（`https://qoder.com.cn/device/selectAccounts?...`）。
+- **Qoder国际**：`auth.login.start` 收到 provider `qoder-ai`，立即生成国际版设备授权 ticket，并**直接返回 Qoder 官方授权链接**（`https://qoder.com/device/selectAccounts?...`）。
 
-登录页内仍可选择「浏览器授权」或「PAT 导入」，完成后自动提交给 CPA 保存；`auth.login.start` 响应包含 `Provider`（`qoder` / `qoder-ai`）与 `Metadata.region`，轮询由 CPA 用对应 provider 调 `auth.login.poll`。对应的管理路由为 `/v0/management/qoder-auth-url` 与 `/v0/management/qoder-ai-auth-url`。登录页独立打开时会要求输入管理密钥（只保存在页面内存中）；从管理中心内嵌打开时自动读取已记住的密钥。
+点开卡片给出的链接后浏览器直接进入 Qoder 授权页完成登录；CPA 轮询 `/v0/management/get-auth-status` 时，插件在 `auth.login.poll` 中用 ticket（nonce + verifier）向 Qoder 轮询设备 token，授权完成后自动保存凭证。整个过程没有插件中转页面。`auth.login.start` 响应包含 `Provider`（`qoder` / `qoder-ai`）、`Metadata.region` 以及兜底用的 `Metadata.login_page`；对应的管理路由为 `/v0/management/qoder-auth-url` 与 `/v0/management/qoder-ai-auth-url`。
+
+> 插件登录页 `/v0/resource/plugins/cpa-qoder/login?state=...&region=cn|global` 仍保留作为手动兜底（例如浏览器拦截弹窗时手动打开 `Metadata.login_page`，或用于 PAT 导入），但 OAuth 卡片和面板的浏览器授权都不会再跳到该页面。
 
 ### 凭证文件
 
@@ -184,7 +186,7 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 | 路由 | 鉴权 | 说明 |
 | --- | --- | --- |
 | `GET /v0/resource/plugins/cpa-qoder/panel` | 无（静态壳） | 控制面板单页应用（CSP 哈希校验，仅允许自身脚本与同源请求）。 |
-| `GET /v0/resource/plugins/cpa-qoder/login` | 无（静态壳） | 登录页（接受 `?state=` 与可选的 `?region=cn|global`，带 region 时自动锁定区域），供管理中心 OAuth 卡片（Qoder国内 / Qoder国际）或面板发起登录。 |
+| `GET /v0/resource/plugins/cpa-qoder/login` | 无（静态壳） | 手动兜底登录页（接受 `?state=` 与可选的 `?region=cn|global`，带 region 时自动锁定区域）；OAuth 卡片已直接跳转 Qoder 授权页，不再经过此页。 |
 | `GET /v0/management/plugins/qoder/view` | 管理密钥 | 控制面板数据 JSON。参数：`refresh=all|<auth_index>|<file_name>` 强制刷新额度与签到探测（5 秒内节流）；`probe=0` 跳过签到状态探测；默认读 60 秒缓存。 |
 | `POST /v0/management/plugins/qoder/checkin` | 管理密钥 | 立即签到。Body：`{"all":true}` 或 `{"auth_index":"..."}` / `{"file_name":"..."}`。 |
 | `POST /v0/management/plugins/qoder/connect` | 管理密钥 | 登录提交：`{"state","method":"oauth|pat","region":"cn|global","pat":"..."}`。OAuth 返回 `{"status":"authorization_required","url":"..."}`；PAT 校验通过后返回 `{"status":"connected"}`。 |

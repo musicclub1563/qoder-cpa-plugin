@@ -61,7 +61,11 @@ func credentialLock(key string) *sync.Mutex {
 	return actual.(*sync.Mutex)
 }
 
-func loginLink(state, region string) string {
+// loginPageLink is the plugin's own sign-in page for one flow. The OAuth
+// portals return the Qoder authorization URL directly; this page remains as a
+// manual fallback (and for PAT import) and is exposed through the resource
+// route /v0/resource/plugins/<id>/login.
+func loginPageLink(state, region string) string {
 	path := resourceBasePath + loginResourcePath + "?state=" + url.QueryEscape(state) + "&region=" + url.QueryEscape(qoder.NormalizeRegion(region))
 	if base := currentLoginBaseURL(); base != "" {
 		return base + path
@@ -533,17 +537,37 @@ func handleLoginStart(raw []byte) ([]byte, error) {
 	}
 	state := hex.EncodeToString(stateBytes)
 	expiresAt := time.Now().UTC().Add(loginFlowLifetime)
-	region, identifier := authProviderRegion(req.Provider)
+	regionName, identifier := authProviderRegion(req.Provider)
+	// Start the Qoder device authorization right away and hand its URL straight
+	// to the OAuth card, so the browser lands on Qoder without an intermediate
+	// plugin page. auth.login.poll then polls this ticket to completion.
+	region := qauth.RegionByName(regionName)
+	ticket, err := qauth.StartDeviceFlow(region.Name)
+	if err != nil {
+		return nil, fmt.Errorf("start Qoder device authorization: %w", err)
+	}
 	loginFlowsMu.Lock()
 	cleanupLoginFlowsLocked(time.Now().UTC())
-	loginFlows[state] = &loginFlow{ExpiresAt: expiresAt, Region: region, Provider: identifier}
+	loginFlows[state] = &loginFlow{
+		ExpiresAt: expiresAt,
+		Region:    region.Name,
+		Provider:  identifier,
+		Method:    "oauth",
+		Ticket:    ticket,
+		Used:      true,
+		Message:   "等待浏览器完成 Qoder 授权",
+	}
 	loginFlowsMu.Unlock()
 	return okEnvelope(pluginapi.AuthLoginStartResponse{
 		Provider:  identifier,
-		URL:       loginLink(state, region),
+		URL:       ticket.URL,
 		State:     state,
 		ExpiresAt: expiresAt,
-		Metadata:  map[string]any{"region": region, "portal": identifier},
+		Metadata: map[string]any{
+			"region":     region.Name,
+			"portal":     identifier,
+			"login_page": loginPageLink(state, region.Name),
+		},
 	})
 }
 
