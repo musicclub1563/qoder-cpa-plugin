@@ -1,0 +1,695 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/qoder-cpa/qoder-cpa-plugin/internal/qauth"
+	"github.com/qoder-cpa/qoder-cpa-plugin/internal/qoder"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+)
+
+type rawEnvelope struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result"`
+	Error  *envelopeError  `json:"error"`
+}
+
+func parseEnvelope(t *testing.T, raw []byte) rawEnvelope {
+	t.Helper()
+	var env rawEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("invalid envelope: %v (%s)", err, raw)
+	}
+	return env
+}
+
+func decodeResult[T any](t *testing.T, raw []byte) T {
+	t.Helper()
+	env := parseEnvelope(t, raw)
+	if !env.OK {
+		t.Fatalf("envelope not ok: %+v", env.Error)
+	}
+	var out T
+	if err := json.Unmarshal(env.Result, &out); err != nil {
+		t.Fatalf("decode result: %v (%s)", err, env.Result)
+	}
+	return out
+}
+
+func decodeManagementBody[T any](t *testing.T, raw []byte) T {
+	t.Helper()
+	resp := decodeResult[pluginapi.ManagementResponse](t, raw)
+	var out T
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		t.Fatalf("decode management body: %v (%s)", err, resp.Body)
+	}
+	return out
+}
+
+func resetPluginState(t *testing.T) {
+	t.Helper()
+	settingsMu.Lock()
+	pluginSettings = defaultPluginSettings()
+	settingsMu.Unlock()
+	loginBaseURL.Store("")
+	hostAuthDir.Store("")
+	hostProxyURL.Store("")
+	loginFlowsMu.Lock()
+	loginFlows = map[string]*loginFlow{}
+	loginFlowsMu.Unlock()
+	stopScheduler()
+	t.Setenv("QODER_SIGNATURE_SECRET", "")
+}
+
+func fakeHost(t *testing.T, handler func(method string, request []byte) ([]byte, error)) {
+	t.Helper()
+	old := hostCallFunc
+	hostCallFunc = handler
+	t.Cleanup(func() { hostCallFunc = old })
+}
+
+func hostOK(t *testing.T, result any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := json.Marshal(map[string]any{"ok": true, "result": json.RawMessage(raw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func TestPluginRegistrationAndRoutes(t *testing.T) {
+	resetPluginState(t)
+	raw, err := handleMethod(pluginabi.MethodPluginRegister, []byte(`{"config_yaml":"debug: false\n"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := decodeResult[registration](t, raw)
+	if reg.SchemaVersion != pluginabi.SchemaVersion {
+		t.Fatalf("schema version = %d", reg.SchemaVersion)
+	}
+	if reg.Metadata.Name != pluginDisplayName || reg.Metadata.Logo == "" || !strings.HasPrefix(reg.Metadata.Logo, "data:image/png;base64,") {
+		t.Fatalf("metadata wrong: %+v", reg.Metadata)
+	}
+	caps := reg.Capabilities
+	if !caps.ModelProvider || !caps.AuthProvider || !caps.Executor || !caps.ManagementAPI || !caps.QuotaProvider {
+		t.Fatalf("capabilities missing: %+v", caps)
+	}
+	if len(caps.ExecutorInputFormats) != 1 || caps.ExecutorInputFormats[0] != "openai" {
+		t.Fatalf("input formats = %v", caps.ExecutorInputFormats)
+	}
+	if len(caps.ExecutorOutputFormats) != 1 || caps.ExecutorOutputFormats[0] != "openai" {
+		t.Fatalf("output formats = %v", caps.ExecutorOutputFormats)
+	}
+	mgmt := decodeResult[managementRegistrationResponse](t, mustHandle(t, pluginabi.MethodManagementRegister, nil))
+	var paths []string
+	for _, route := range mgmt.Routes {
+		paths = append(paths, route.Method+" "+route.Path)
+	}
+	joined := strings.Join(paths, ",")
+	for _, want := range []string{"GET " + statusRoute, "POST " + connectRoute, "GET " + panelViewRoute, "POST " + panelCheckinRoute} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("management route %q missing: %s", want, joined)
+		}
+	}
+	var resources []string
+	for _, res := range mgmt.Resources {
+		resources = append(resources, res.Path+"="+res.Menu)
+	}
+	resJoined := strings.Join(resources, ",")
+	if !strings.Contains(resJoined, usageResourcePath+"=Qoder 控制面板") || !strings.Contains(resJoined, loginResourcePath+"=") {
+		t.Fatalf("resource routes wrong: %s", resJoined)
+	}
+	if _, err := handleMethod(pluginabi.MethodAuthIdentifier, nil); err != nil {
+		t.Fatal(err)
+	}
+	ident := decodeResult[identifierResponse](t, mustHandle(t, pluginabi.MethodAuthIdentifier, nil))
+	if ident.Identifier != "qoder" {
+		t.Fatalf("identifier = %q", ident.Identifier)
+	}
+}
+
+func mustHandle(t *testing.T, method string, body []byte) []byte {
+	t.Helper()
+	raw, err := handleMethod(method, body)
+	if err != nil {
+		t.Fatalf("handleMethod(%s): %v", method, err)
+	}
+	return raw
+}
+
+func TestConfigureSettings(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+	cfg := "plugins:\n  configs:\n    cpa-qoder:\n      auto_checkin: false\n      checkin_time: \"07:30\"\n      login_base_url: \"http://127.0.0.1:8317/\"\n"
+	payload, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte(cfg)})
+	_ = mustHandle(t, pluginabi.MethodPluginReconfigure, payload)
+	settingsMu.RLock()
+	settings := pluginSettings
+	settingsMu.RUnlock()
+	if settings.autoCheckinEnabled() {
+		t.Fatal("auto_checkin false not applied")
+	}
+	if settings.CheckinTime != "07:30" {
+		t.Fatalf("checkin_time = %q", settings.CheckinTime)
+	}
+	if currentLoginBaseURL() != "http://127.0.0.1:8317" {
+		t.Fatalf("login_base_url = %q", currentLoginBaseURL())
+	}
+	bad := "plugins:\n  configs:\n    cpa-qoder:\n      checkin_time: \"99:99\"\n      login_base_url: \"ftp://example.com/path\"\n"
+	payload, _ = json.Marshal(lifecycleRequest{ConfigYAML: []byte(bad)})
+	_ = mustHandle(t, pluginabi.MethodPluginReconfigure, payload)
+	settingsMu.RLock()
+	settings = pluginSettings
+	settingsMu.RUnlock()
+	if settings.CheckinTime != "09:00" {
+		t.Fatalf("invalid checkin_time not reset: %q", settings.CheckinTime)
+	}
+	if settings.LoginBaseURL != "" {
+		t.Fatalf("invalid login_base_url accepted: %q", settings.LoginBaseURL)
+	}
+	for _, tc := range []struct {
+		raw  string
+		ok   bool
+		want string
+	}{
+		{" 08:05 ", true, "08:05"},
+		{"23:59", true, "23:59"},
+		{"24:00", false, ""},
+		{"9:00", false, ""},
+		{"ab:cd", false, ""},
+	} {
+		got, ok := normalizeCheckinTime(tc.raw)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("normalizeCheckinTime(%q) = %q,%v", tc.raw, got, ok)
+		}
+	}
+}
+
+func TestParseAuthPATAndUnknownProvider(t *testing.T) {
+	resetPluginState(t)
+	credJSON := `{"type":"qoder","auth_method":"pat","region":"cn","uid":"u-100","nickname":"Neo","plan":"Free","pat":"pat-1234567890abcdef","priority":3,"note":"主号"}`
+	req, _ := json.Marshal(pluginapi.AuthParseRequest{Provider: "qoder", FileName: "qoder-pat-u-100.json", RawJSON: []byte(credJSON)})
+	resp := decodeResult[pluginapi.AuthParseResponse](t, mustHandle(t, pluginabi.MethodAuthParse, req))
+	if !resp.Handled {
+		t.Fatal("Qoder credential not handled")
+	}
+	auth := resp.Auth
+	if auth.Provider != "qoder" || auth.FileName != "qoder-pat-u-100.json" || auth.ID != auth.FileName {
+		t.Fatalf("auth identity wrong: %+v", auth)
+	}
+	if auth.Label != "Neo" {
+		t.Fatalf("label = %q", auth.Label)
+	}
+	if auth.Metadata["auth_method"] != "pat" || auth.Metadata["region"] != "cn" || auth.Metadata["auth_kind"] != "oauth" {
+		t.Fatalf("metadata wrong: %+v", auth.Metadata)
+	}
+	if auth.Attributes["auth_kind"] != "oauth" || auth.Attributes["auth_method"] != "pat" {
+		t.Fatalf("attributes wrong: %+v", auth.Attributes)
+	}
+	cred, err := decodeCredential(auth.StorageJSON)
+	if err != nil {
+		t.Fatalf("stored credential not decodable: %v", err)
+	}
+	if cred.PAT != "pat-1234567890abcdef" || cred.UID != "u-100" || cred.Nickname != "Neo" || cred.Priority != 3 || cred.Note != "主号" {
+		t.Fatalf("stored credential fields lost: %+v", cred)
+	}
+
+	// Other provider label must not be consumed.
+	reqOther, _ := json.Marshal(pluginapi.AuthParseRequest{Provider: "kiro", FileName: "kiro.json", RawJSON: []byte(credJSON)})
+	other := decodeResult[pluginapi.AuthParseResponse](t, mustHandle(t, pluginabi.MethodAuthParse, reqOther))
+	if other.Handled {
+		t.Fatal("foreign provider handled")
+	}
+	// Qoder file name with empty provider still handled.
+	reqByName, _ := json.Marshal(pluginapi.AuthParseRequest{Provider: "", FileName: "qoder-pat-x.json", RawJSON: []byte(credJSON)})
+	byName := decodeResult[pluginapi.AuthParseResponse](t, mustHandle(t, pluginabi.MethodAuthParse, reqByName))
+	if !byName.Handled {
+		t.Fatal("qoder file by name not handled")
+	}
+	// Unrelated JSON with empty provider not handled.
+	reqUnrelated, _ := json.Marshal(pluginapi.AuthParseRequest{Provider: "", FileName: "cred.json", RawJSON: []byte(`{"type":"other","token":"x"}`)})
+	unrelated := decodeResult[pluginapi.AuthParseResponse](t, mustHandle(t, pluginabi.MethodAuthParse, reqUnrelated))
+	if unrelated.Handled {
+		t.Fatal("unrelated file handled")
+	}
+	badReq := pluginapi.AuthParseRequest{Provider: "qoder", FileName: "qoder-bad.json", RawJSON: []byte(`{"type":"qoder"}`)}
+	if _, err := handleMethod(pluginabi.MethodAuthParse, mustJSON(t, badReq)); err == nil {
+		t.Fatal("invalid qoder credential accepted")
+	}
+}
+
+func TestAuthDataRoundTripKeepsCatalogAndHostFields(t *testing.T) {
+	resetPluginState(t)
+	cred := &qoder.Credential{
+		Type: "qoder", AuthMethod: "oauth", Region: "global", UID: "u-2", Nickname: "Mika", Email: "mika@example.com",
+		AccessToken: "access", RefreshToken: "refresh", ExpiresAt: "2030-01-02T03:04:05Z",
+		ModelCatalog: qoder.EncodeCatalog([]qoder.ModelEntry{{Key: "auto", Name: "Auto", Credits: "1x"}}),
+		Extra:        map[string]json.RawMessage{"host_extra": json.RawMessage(`"keep"`)},
+		HostMetadata: map[string]any{"priority": float64(5), "host_extra": "keep"},
+	}
+	if err := qoder.NormalizeCredential(cred); err != nil {
+		t.Fatal(err)
+	}
+	data := authData(cred, "")
+	if data.FileName == "" || !strings.HasPrefix(data.FileName, "qoder-oauth-") {
+		t.Fatalf("file name = %q", data.FileName)
+	}
+	if _, exists := data.Metadata[modelCatalogKey]; exists {
+		t.Fatal("model catalog leaked into metadata")
+	}
+	if data.Metadata["refresh_interval_seconds"] == nil {
+		t.Fatal("oauth refresh interval missing")
+	}
+	if data.NextRefreshAfter.IsZero() {
+		t.Fatal("oauth NextRefreshAfter missing")
+	}
+	stored, err := decodeCredential(data.StorageJSON)
+	if err != nil {
+		t.Fatalf("storage roundtrip failed: %v", err)
+	}
+	if stored.AccessToken != "access" || stored.RefreshToken != "refresh" || stored.UID != "u-2" || stored.Email != "mika@example.com" {
+		t.Fatalf("storage lost fields: %+v", stored)
+	}
+	if len(qoder.ParseCatalog(stored.ModelCatalog)) != 1 {
+		t.Fatalf("catalog lost in storage: %s", stored.ModelCatalog)
+	}
+	var storageMap map[string]any
+	if err := json.Unmarshal(data.StorageJSON, &storageMap); err != nil {
+		t.Fatal(err)
+	}
+	if storageMap["host_extra"] != "keep" || storageMap["type"] != "qoder" || storageMap["auth_kind"] != "oauth" {
+		t.Fatalf("host fields not preserved: %v", storageMap)
+	}
+	// Path echo on host updates.
+	attrs := map[string]string{"path": "C:/auth/qoder-oauth-mika.json", "source": "C:/auth/qoder-oauth-mika.json"}
+	updated := authDataForHostUpdate(cred, attrs, "old-id")
+	if updated.FileName != "qoder-oauth-mika.json" || updated.Attributes["path"] != "C:/auth/qoder-oauth-mika.json" || updated.Attributes["source_backend"] != "file" {
+		t.Fatalf("host update auth wrong: %+v", updated.Attributes)
+	}
+}
+
+func TestCredentialDecodeCamelCaseFallbacks(t *testing.T) {
+	raw := `{"type":"qoder","authMethod":"oauth","realm":"intl","userId":"u-7","accessToken":"acc","refreshToken":"ref","expiresAt":"2030-01-01T00:00:00Z","qoder_model_catalog":[{"key":"auto","name":"Auto","credits":"1x"}]}`
+	cred, err := decodeCredential([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cred.AuthMethod != "oauth" || cred.Region != "global" || cred.UID != "u-7" || cred.AccessToken != "acc" || cred.RefreshToken != "ref" {
+		t.Fatalf("fallback decode wrong: %+v", cred)
+	}
+	if len(qoder.ParseCatalog(cred.ModelCatalog)) != 1 {
+		t.Fatalf("catalog not decoded: %s", cred.ModelCatalog)
+	}
+	if _, err := decodeCredential([]byte("not json")); err == nil {
+		t.Fatal("invalid credential accepted")
+	}
+	if _, err := decodeCredential([]byte(`{"type":"qoder","auth_method":"pat"}`)); err == nil {
+		t.Fatal("credential without PAT accepted")
+	}
+}
+
+func TestLoginStartAndConnectValidation(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+	loginBaseURL.Store("http://127.0.0.1:8317")
+	resp := decodeResult[pluginapi.AuthLoginStartResponse](t, mustHandle(t, pluginabi.MethodAuthLoginStart, []byte(`{"provider":"qoder"}`)))
+	if resp.Provider != "qoder" || resp.State == "" || resp.URL == "" {
+		t.Fatalf("login start response wrong: %+v", resp)
+	}
+	if !strings.HasPrefix(resp.URL, "http://127.0.0.1:8317/v0/resource/plugins/cpa-qoder/login?state=") {
+		t.Fatalf("login URL = %q", resp.URL)
+	}
+	loginFlowsMu.Lock()
+	flow := loginFlows[resp.State]
+	loginFlowsMu.Unlock()
+	if flow == nil || flow.ExpiresAt.Before(time.Now()) {
+		t.Fatalf("login flow not stored: %+v", flow)
+	}
+	// Polling before a method is chosen stays pending.
+	pollResp := decodeResult[pluginapi.AuthLoginPollResponse](t, mustHandle(t, pluginabi.MethodAuthLoginPoll, []byte(`{"state":"`+resp.State+`"}`)))
+	if pollResp.Status != pluginapi.AuthLoginStatusPending {
+		t.Fatalf("poll status = %v", pollResp.Status)
+	}
+	// Unknown state → error status.
+	unknown := decodeResult[pluginapi.AuthLoginPollResponse](t, mustHandle(t, pluginabi.MethodAuthLoginPoll, []byte(`{"state":"nope"}`)))
+	if unknown.Status != pluginapi.AuthLoginStatusError {
+		t.Fatalf("unknown state poll = %v", unknown.Status)
+	}
+
+	// Connect with unknown state fails with 400.
+	body, _ := json.Marshal(connectRequest{State: "missing", Method: "pat", PAT: "pat-1234567890abcdef"})
+	raw, err := handleManagement(mustJSON(t, pluginapi.ManagementRequest{Method: "POST", Path: managementBasePath + connectRoute, Body: body}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgmtResp := decodeResult[pluginapi.ManagementResponse](t, raw)
+	if mgmtResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("connect unknown state status = %d", mgmtResp.StatusCode)
+	}
+	// Connect with invalid PAT returns 400 and leaves the flow retryable.
+	body, _ = json.Marshal(connectRequest{State: resp.State, Method: "pat", PAT: "short"})
+	payload := mustJSON(t, pluginapi.ManagementRequest{Method: "POST", Path: managementBasePath + connectRoute, Body: body})
+	raw, err = handleManagement(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgmtResp = decodeResult[pluginapi.ManagementResponse](t, raw)
+	if mgmtResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(mgmtResp.Body), "PAT") {
+		t.Fatalf("connect invalid PAT response: %d %s", mgmtResp.StatusCode, mgmtResp.Body)
+	}
+	// Unsupported method → 400.
+	body, _ = json.Marshal(connectRequest{State: resp.State, Method: "magic"})
+	payload = mustJSON(t, pluginapi.ManagementRequest{Method: "POST", Path: managementBasePath + connectRoute, Body: body})
+	raw, err = handleManagement(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgmtResp = decodeResult[pluginapi.ManagementResponse](t, raw)
+	if mgmtResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unsupported connect method status = %d", mgmtResp.StatusCode)
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestParsePATInput(t *testing.T) {
+	cases := []struct {
+		raw, cred, hint string
+		wantPAT         string
+		wantRegion      string
+		wantErr         bool
+	}{
+		{"pat-1234567890abcdef", "", "", "pat-1234567890abcdef", "cn", false},
+		{"global:pat-1234567890abcdef", "", "cn", "pat-1234567890abcdef", "global", false},
+		{"intl:pat-1234567890abcdef", "", "", "pat-1234567890abcdef", "global", false},
+		{"cn:pat-1234567890abcdef", "", "global", "pat-1234567890abcdef", "cn", false},
+		{"", `{"pat":"pat-json-12345678","region":"global"}`, "", "pat-json-12345678", "global", false},
+		{"", `{"api_key":"pat-key-12345678"}`, "cn", "pat-key-12345678", "cn", false},
+		{"", `{"pat":"pat-hint-12345678"}`, "global", "pat-hint-12345678", "global", false},
+		{"", "", "", "", "", true},
+		{"short", "", "", "", "", true},
+		{"", `{"pat":123}`, "", "", "", true},
+		{"", `{bad json`, "", "", "", true},
+	}
+	for _, tc := range cases {
+		pat, region, err := parsePATInput(tc.raw, tc.cred, tc.hint)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("parsePATInput(%q,%q,%q) expected error", tc.raw, tc.cred, tc.hint)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("parsePATInput(%q,%q,%q): %v", tc.raw, tc.cred, tc.hint, err)
+		}
+		if pat != tc.wantPAT || region.Name != tc.wantRegion {
+			t.Fatalf("parsePATInput(%q) = %q/%q, want %q/%q", tc.raw, pat, region.Name, tc.wantPAT, tc.wantRegion)
+		}
+	}
+}
+
+func TestPanelViewWithMockHost(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+	dir := t.TempDir()
+	hostAuthDir.Store(dir)
+	oldNow := panelNow
+	panelNow = func() time.Time { return time.Date(2026, 12, 26, 10, 0, 0, 0, time.Local) }
+	t.Cleanup(func() { panelNow = oldNow })
+
+	patCred := `{"type":"qoder","auth_method":"pat","region":"cn","uid":"u-cn","nickname":"国内号","pat":"pat-1234567890abcdef","expires_at":""}`
+	oauthCred := `{"type":"qoder","auth_method":"oauth","region":"global","uid":"u-gl","nickname":"国际号","access_token":"a","refresh_token":"r","expires_at":"2030-01-01T00:00:00Z","qoder_model_catalog":[{"key":"auto","name":"Auto","credits":"1x"},{"key":"qwen3.5-plus","name":"Qwen3.5 Plus","credits":"0.5x"}]}`
+	files := []pluginapi.HostAuthFileEntry{
+		{AuthIndex: "idx-1", Name: "qoder-pat-cn.json", Provider: "qoder", Type: "qoder", Disabled: true},
+		{AuthIndex: "idx-2", Name: "qoder-oauth-gl.json", Provider: "qoder", Type: "qoder", Disabled: true},
+		{AuthIndex: "idx-3", Name: "kiro.json", Provider: "kiro", Type: "kiro"},
+	}
+	fakeHost(t, func(method string, request []byte) ([]byte, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return hostOK(t, map[string]any{"files": files}), nil
+		case pluginabi.MethodHostAuthGet:
+			var req pluginapi.HostAuthGetRequest
+			_ = json.Unmarshal(request, &req)
+			payload := patCred
+			if req.AuthIndex == "idx-2" {
+				payload = oauthCred
+			}
+			return hostOK(t, map[string]any{"auth_index": req.AuthIndex, "name": "x.json", "json": json.RawMessage(payload)}), nil
+		}
+		return nil, errors.New("unexpected host call: " + method)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	view := buildPanelView(ctx, "", false)
+	if view.Error != "" {
+		t.Fatalf("view error: %s", view.Error)
+	}
+	if view.Totals.Accounts != 2 || view.Totals.Disabled != 2 || view.Totals.Online != 0 || view.Totals.CN != 1 || view.Totals.Global != 1 {
+		t.Fatalf("totals wrong: %+v", view.Totals)
+	}
+	if len(view.Accounts) != 2 {
+		t.Fatalf("accounts = %d", len(view.Accounts))
+	}
+	for _, account := range view.Accounts {
+		if account.StatusKey != "disabled" || account.Status != "已禁用" {
+			t.Fatalf("disabled account status wrong: %+v", account)
+		}
+		if account.Checkin == nil {
+			t.Fatalf("disabled account missing checkin placeholder")
+		}
+	}
+	if len(view.Models) != 2 || view.Models[0].Accounts != 1 {
+		t.Fatalf("model aggregation wrong: %+v", view.Models)
+	}
+	if view.Schedule.Enabled != true || view.Schedule.NextRun == "" || view.Schedule.Time != "09:00" {
+		t.Fatalf("schedule wrong: %+v", view.Schedule)
+	}
+	if view.Config.PluginID != pluginID || len(view.Config.CheckinConfig) == 0 {
+		t.Fatalf("config block wrong: %+v", view.Config)
+	}
+}
+
+func TestPanelViewAPIAndCheckinValidation(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+	hostAuthDir.Store(t.TempDir())
+	fakeHost(t, func(method string, request []byte) ([]byte, error) {
+		if method == pluginabi.MethodHostAuthList {
+			return hostOK(t, map[string]any{"files": []pluginapi.HostAuthFileEntry{}}), nil
+		}
+		return nil, errors.New("unexpected host call: " + method)
+	})
+	raw := mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "GET", Path: managementBasePath + panelViewRoute}))
+	view := decodeManagementBody[panelView](t, raw)
+	if view.Totals.Accounts != 0 || view.GeneratedAt == "" {
+		t.Fatalf("empty view wrong: %+v", view)
+	}
+	raw = mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "POST", Path: managementBasePath + panelCheckinRoute, Body: []byte(`{"all":true}`)}))
+	checkin := decodeManagementBody[map[string]any](t, raw)
+	if results, ok := checkin["results"].([]any); !ok || len(results) != 0 {
+		t.Fatalf("empty all checkin wrong: %v", checkin)
+	}
+	raw = mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "POST", Path: managementBasePath + panelCheckinRoute, Body: []byte(`{"auth_index":"nope"}`)}))
+	resp := decodeResult[pluginapi.ManagementResponse](t, raw)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown account checkin status = %d", resp.StatusCode)
+	}
+	raw = mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "GET", Path: managementBasePath + panelCheckinRoute}))
+	resp = decodeResult[pluginapi.ManagementResponse](t, raw)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET checkin status = %d", resp.StatusCode)
+	}
+}
+
+func TestPanelShellsAndCSP(t *testing.T) {
+	resetPluginState(t)
+	raw := mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "GET", Path: resourceBasePath + usageResourcePath}))
+	resp := decodeResult[pluginapi.ManagementResponse](t, raw)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("panel shell status = %d", resp.StatusCode)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{"Qoder 控制面板", "概览与凭证", "今日签到", "添加 Qoder 凭证", "data:image/png;base64,", "qoder-auth-url", "get-auth-status"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("panel shell missing %q", want)
+		}
+	}
+	if body != string(panelShell.Body) {
+		t.Fatal("panel shell bytes unstable")
+	}
+	csp := resp.Headers.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "sha256-") || !strings.Contains(csp, "connect-src 'self'") || !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Fatalf("panel CSP wrong: %q", csp)
+	}
+	loginRaw := mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "GET", Path: resourceBasePath + loginResourcePath}))
+	loginResp := decodeResult[pluginapi.ManagementResponse](t, loginRaw)
+	if loginResp.StatusCode != http.StatusOK || !strings.Contains(string(loginResp.Body), "Qoder 账号登录") {
+		t.Fatalf("login shell wrong: %d", loginResp.StatusCode)
+	}
+	notFound := mustHandle(t, pluginabi.MethodManagementHandle, mustJSON(t, pluginapi.ManagementRequest{Method: "GET", Path: managementBasePath + "/plugins/qoder/none"}))
+	nf := decodeResult[pluginapi.ManagementResponse](t, notFound)
+	if nf.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown route status = %d", nf.StatusCode)
+	}
+}
+
+func TestCheckinStateScheduleAndCompose(t *testing.T) {
+	resetPluginState(t)
+	defer resetPluginState(t)
+	hostAuthDir.Store(t.TempDir())
+	oldNow := panelNow
+	panelNow = func() time.Time { return time.Date(2026, 12, 26, 10, 30, 0, 0, time.Local) }
+	t.Cleanup(func() { panelNow = oldNow })
+
+	recordAccountCheckin("a.json", &qoder.CheckinResult{OK: true, Claimed: 1, Message: "签到成功"}, nil, false)
+	st := accountStateFor("a.json")
+	if st == nil || st.Date != "2026-12-26" || st.Status != "checked" || !st.OK {
+		t.Fatalf("recorded state wrong: %+v", st)
+	}
+	composed := composeCheckin("a.json", nil, "probe failed", time.Time{})
+	if composed == nil || composed.Status != "checked" {
+		t.Fatalf("composeCheckin should keep recorded success: %+v", composed)
+	}
+	if fromState := checkinFromState("a.json"); fromState.Status != "checked" || fromState.Claimed != 1 {
+		t.Fatalf("checkinFromState wrong: %+v", fromState)
+	}
+	// Next day the stored state expires.
+	panelNow = func() time.Time { return time.Date(2026, 12, 27, 10, 30, 0, 0, time.Local) }
+	if stale := composeCheckin("a.json", nil, "", time.Time{}); stale.Status != "unknown" {
+		t.Fatalf("stale state reused: %+v", stale)
+	}
+	// Probe with claimable wins over unknown state.
+	probe := &qoder.CheckinResult{Claimable: 2, Message: "可领取 2 项"}
+	if got := composeCheckin("b.json", probe, "", time.Now()); got.Status != "claimable" || got.Claimable != 2 {
+		t.Fatalf("claimable probe wrong: %+v", got)
+	}
+	if got := composeCheckin("c.json", &qoder.CheckinResult{Claimed: 1, Already: true}, "", time.Now()); got.Status != "checked" {
+		t.Fatalf("already probe wrong: %+v", got)
+	}
+	if got := composeCheckin("d.json", &qoder.CheckinResult{Info: true, Message: "暂无"}, "", time.Now()); got.Status != "none" {
+		t.Fatalf("info probe wrong: %+v", got)
+	}
+
+	// Schedule: at 10:30 with 09:00 schedule, next run is tomorrow 09:00.
+	panelNow = func() time.Time { return time.Date(2026, 12, 26, 10, 30, 0, 0, time.Local) }
+	sched := buildPanelSchedule(&panelStateFile{})
+	if sched.NextRunText != "12-27 09:00" {
+		t.Fatalf("next run = %q", sched.NextRunText)
+	}
+	panelNow = func() time.Time { return time.Date(2026, 12, 26, 8, 0, 0, 0, time.Local) }
+	if sched := buildPanelSchedule(&panelStateFile{}); sched.NextRunText != "12-26 09:00" {
+		t.Fatalf("same-day next run = %q", sched.NextRunText)
+	}
+	panelNow = func() time.Time { return time.Date(2026, 12, 26, 10, 30, 0, 0, time.Local) }
+	settingsMu.Lock()
+	off := false
+	pluginSettings.AutoCheckin = &off
+	settingsMu.Unlock()
+	if sched := buildPanelSchedule(&panelStateFile{}); sched.Enabled || sched.NextRun != "" {
+		t.Fatalf("disabled schedule wrong: %+v", sched)
+	}
+}
+
+func TestQuotaFromAccount(t *testing.T) {
+	account := panelAccount{UserTag: "Pro", Plan: "PLAN_TIER_PRO", Quota: &panelQuota{
+		Total: 100, Used: 25, Remaining: 75, ExpiresAtMs: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC).UnixMilli(),
+	}}
+	resp := quotaFromAccount(account)
+	if resp.Subscription == nil || resp.Subscription.Plan != "Pro" || resp.Subscription.TierID != "PLAN_TIER_PRO" {
+		t.Fatalf("subscription wrong: %+v", resp.Subscription)
+	}
+	if len(resp.Groups) != 1 || len(resp.Groups[0].Buckets) != 1 {
+		t.Fatalf("groups wrong: %+v", resp.Groups)
+	}
+	bucket := resp.Groups[0].Buckets[0]
+	if bucket.RemainingFraction != 0.75 || bucket.Description != "25 / 100" || bucket.ResetTime == "" {
+		t.Fatalf("bucket wrong: %+v", bucket)
+	}
+	if len(resp.Summary) != 3 {
+		t.Fatalf("summary = %+v", resp.Summary)
+	}
+	empty := quotaFromAccount(panelAccount{})
+	if empty.Subscription != nil || len(empty.Groups) != 0 {
+		t.Fatalf("empty quota should be bare: %+v", empty)
+	}
+	if raw, err := handleQuotaDescribe(); err != nil || !strings.Contains(string(raw), `"supported_providers":["qoder"]`) {
+		t.Fatalf("quota describe wrong: %s %v", raw, err)
+	}
+}
+
+func TestPluginErrorMappingAndTokenCount(t *testing.T) {
+	busy := &qauth.BusyError{Status: 403, Code: qauth.QoderBusyCode, Message: "busy", Retry: 7 * time.Second}
+	mapped := pluginError(busy)
+	if mapped.HTTPStatus != 429 || mapped.RetryAfterSeconds != 7 || !mapped.Retryable {
+		t.Fatalf("busy mapping wrong: %+v", mapped)
+	}
+	upstream := &qauth.UpstreamError{Status: 503, Body: "down"}
+	if m := pluginError(upstream); m.HTTPStatus != 503 || !m.Retryable {
+		t.Fatalf("upstream mapping wrong: %+v", m)
+	}
+	if m := pluginError(pluginStatusError{status: 400, message: "bad"}); m.HTTPStatus != 400 || m.Retryable {
+		t.Fatalf("status error mapping wrong: %+v", m)
+	}
+	if m := pluginError(context.DeadlineExceeded); m.HTTPStatus != http.StatusGatewayTimeout {
+		t.Fatalf("deadline mapping wrong: %+v", m)
+	}
+	if n := estimateInputTokens([]byte(`{"model":"m","messages":[{"role":"user","content":"你好，帮我查一下上海今天的天气"}]}`)); n <= 0 {
+		t.Fatalf("token estimate = %d", n)
+	}
+	if n := estimateInputTokens(nil); n != 0 {
+		t.Fatalf("empty token estimate = %d", n)
+	}
+}
+
+func TestExecutorRejectsBadCredential(t *testing.T) {
+	resetPluginState(t)
+	payload := mustJSON(t, pluginapi.ExecutorRequest{AuthID: "a", AuthProvider: "qoder", StorageJSON: []byte(`{}`), Model: "auto", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)})
+	raw, err := handleMethod(pluginabi.MethodExecutorExecute, payload)
+	if err == nil {
+		t.Fatalf("expected error, got %s", raw)
+	}
+	if m := pluginError(err); m.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", m.HTTPStatus)
+	}
+}
+
+func TestConcurrentPanelCacheAccess(t *testing.T) {
+	hostAuthDir.Store(t.TempDir())
+	key := "a.json|uid|x"
+	entry := panelCacheEntryFor(key)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = panelCacheEntryFor(key)
+			_ = entry
+		}()
+	}
+	wg.Wait()
+	invalidatePanelCache("a.json")
+	if got := panelCacheEntryFor(key); got == nil {
+		t.Fatal("cache entry lost after invalidation")
+	}
+}

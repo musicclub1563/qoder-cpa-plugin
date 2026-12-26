@@ -1,0 +1,324 @@
+name: Qoder plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag to build and release (leave empty for a dev build of the selected ref)
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test ./...
+      - run: go vet ./...
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+      - name: Scan tracked files for secrets
+        shell: pwsh
+        run: |
+          $patterns = @(
+            '(?i)(refresh[_-]?token|client[_-]?secret|access[_-]?token)\s*[=:]\s*["'']?[A-Za-z0-9_./+=-]{40,}',
+            '(?i)"pat"\s*:\s*"[A-Za-z0-9_./+=-]{40,}"',
+            'Atzr\|[A-Za-z0-9_./+=-]{30,}',
+            'AQoDYXdzEJr[A-Za-z0-9_./+=-]{20,}'
+          )
+          $trackedFiles = git ls-files | Where-Object { $_ -ne 'go.sum' -and (Test-Path -LiteralPath $_) }
+          $findings = foreach ($file in $trackedFiles) {
+            Select-String -LiteralPath $file -Pattern $patterns
+          }
+          if ($findings) {
+            $findings | ForEach-Object { "{0}:{1}" -f $_.Path, $_.LineNumber }
+            throw 'Potential secret found in tracked files.'
+          }
+
+  # Release assets go straight to a draft GitHub release instead of through
+  # actions/upload-artifact, so the account's artifact storage quota can never
+  # block a release. The draft is published only after every target uploaded.
+  # A tag push releases that tag; workflow_dispatch with `tag` releases an
+  # existing tag without moving it.
+  prepare-release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag=""
+          if [[ -n "$INPUT_TAG" ]]; then tag="$INPUT_TAG"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [[ -n "$tag" && "$tag" != v* ]]; then echo "tag must start with v: $tag" >&2; exit 1; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create draft release
+        if: steps.resolve.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --verify-tag \
+              --title "Qoder plugin $TAG" \
+              --generate-notes
+          fi
+
+  windows-amd64:
+    needs: prepare-release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          $env:CGO_ENABLED = '1'
+          $version = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart('v') } else { "dev-$((git rev-parse HEAD).Substring(0,7))" }
+          go build -trimpath -buildmode=c-shared `
+            -ldflags "-X main.pluginVersion=$version" `
+            -o package/cpa-qoder.dll ./cmd/qoder-plugin
+          # The linker drops an -X that names a missing symbol without an error.
+          # The source default is "dev", so a missing stamped version string means
+          # the stamp never applied.
+          $stamped = [System.IO.File]::ReadAllText('package/cpa-qoder.dll', [System.Text.Encoding]::ASCII)
+          if (-not $stamped.Contains($version)) { throw "cpa-qoder.dll is missing stamped version $version" }
+          $hash = (Get-FileHash -Algorithm SHA256 package/cpa-qoder.dll).Hash.ToLowerInvariant()
+          "$hash  cpa-qoder.dll`n" | Set-Content -NoNewline -Encoding ascii package/cpa-qoder.dll.sha256
+          Compress-Archive -Path package/* -DestinationPath cpa-qoder-windows-amd64.zip
+          $archiveHash = (Get-FileHash -Algorithm SHA256 cpa-qoder-windows-amd64.zip).Hash.ToLowerInvariant()
+          "$archiveHash  cpa-qoder-windows-amd64.zip`n" | Set-Content -NoNewline -Encoding ascii cpa-qoder-windows-amd64.zip.sha256
+          # The plugin store looks for one exact asset name per platform and
+          # reads nothing but zip, so a release also carries that name. The
+          # archive above keeps its own name for manual installs.
+          if ($env:RELEASE_TAG) {
+            $storeZip = "cpa-qoder_${version}_windows_amd64.zip"
+            Compress-Archive -Path package/* -DestinationPath $storeZip
+            $storeHash = (Get-FileHash -Algorithm SHA256 $storeZip).Hash.ToLowerInvariant()
+            "$storeHash  $storeZip`n" | Set-Content -NoNewline -Encoding ascii "$storeZip.sha256"
+          }
+          # Every checksum file must read like sha256sum output, one entry ending
+          # in LF, or `sha256sum -c` on Linux and macOS reports it as missing.
+          foreach ($sum in Get-ChildItem -Path package/*.sha256, *.sha256) {
+            $bytes = [System.IO.File]::ReadAllBytes($sum.FullName)
+            if ($bytes -contains 13 -or $bytes[-1] -ne 10) { throw "$($sum.Name) must end its entry with LF only" }
+          }
+      - name: Upload release assets
+        if: env.RELEASE_TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          gh release upload $env:RELEASE_TAG `
+            cpa-qoder-windows-amd64.zip cpa-qoder-windows-amd64.zip.sha256 `
+            "cpa-qoder_${version}_windows_amd64.zip" "cpa-qoder_${version}_windows_amd64.zip.sha256" `
+            --repo $env:GITHUB_REPOSITORY --clobber
+
+  linux:
+    needs: prepare-release
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            cc: gcc
+          - arch: arm64
+            cc: aarch64-linux-gnu-gcc
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install ARM64 cross compiler
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build package
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "1"
+          CC: ${{ matrix.cc }}
+        run: |
+          mkdir -p package
+          version="dev-$(git rev-parse --short=7 HEAD)"
+          if [[ -n "$RELEASE_TAG" ]]; then version="${RELEASE_TAG#v}"; fi
+          go build -trimpath -buildmode=c-shared \
+            -ldflags "-X main.pluginVersion=$version" \
+            -o package/cpa-qoder.so ./cmd/qoder-plugin
+          strings package/cpa-qoder.so | grep -Fq "$version"
+          nm -D package/cpa-qoder.so | grep -Fq 'cliproxy_plugin_init'
+          sha256sum package/cpa-qoder.so | sed 's#package/##' > package/cpa-qoder.so.sha256
+          tar -C package -czf "cpa-qoder-linux-${GOARCH}.tar.gz" cpa-qoder.so cpa-qoder.h cpa-qoder.so.sha256
+          sha256sum "cpa-qoder-linux-${GOARCH}.tar.gz" > "cpa-qoder-linux-${GOARCH}.tar.gz.sha256"
+          # The plugin store looks for one exact asset name per platform and
+          # reads nothing but zip, so a release also carries that name. The
+          # tarball keeps its own name for manual installs.
+          if [[ -n "$RELEASE_TAG" ]]; then
+            store_zip="cpa-qoder_${version}_linux_${GOARCH}.zip"
+            zip -j -q "$store_zip" package/cpa-qoder.so package/cpa-qoder.h package/cpa-qoder.so.sha256
+            sha256sum "$store_zip" > "$store_zip.sha256"
+          fi
+      - name: Upload release assets
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          gh release upload "$RELEASE_TAG" \
+            "cpa-qoder-linux-${GOARCH}.tar.gz" \
+            "cpa-qoder-linux-${GOARCH}.tar.gz.sha256" \
+            "cpa-qoder_${version}_linux_${GOARCH}.zip" \
+            "cpa-qoder_${version}_linux_${GOARCH}.zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  # macos-15-intel is an x86_64 runner; clang builds both the amd64 library
+  # directly and the arm64 library cross-arch, so both store archives come
+  # from one image.
+  darwin:
+    needs: prepare-release
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            clang_arch: arm64
+          - arch: amd64
+            clang_arch: x86_64
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build package
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "1"
+          CC: clang -arch ${{ matrix.clang_arch }}
+          CLANG_ARCH: ${{ matrix.clang_arch }}
+        run: |
+          mkdir -p package
+          version="dev-$(git rev-parse --short=7 HEAD)"
+          if [[ -n "$RELEASE_TAG" ]]; then version="${RELEASE_TAG#v}"; fi
+          go build -trimpath -buildmode=c-shared \
+            -ldflags "-X main.pluginVersion=$version" \
+            -o package/cpa-qoder.dylib ./cmd/qoder-plugin
+          # The linker drops an -X that names a missing symbol without an error;
+          # the source default is "dev", so the string proves the stamp.
+          grep -aFq "$version" package/cpa-qoder.dylib
+          nm -gU package/cpa-qoder.dylib | grep -Fq 'cliproxy_plugin_init'
+          [[ "$(lipo -archs package/cpa-qoder.dylib)" == "$CLANG_ARCH" ]]
+          (cd package && shasum -a 256 cpa-qoder.dylib > cpa-qoder.dylib.sha256)
+          tar -C package -czf "cpa-qoder-darwin-${GOARCH}.tar.gz" cpa-qoder.dylib cpa-qoder.h cpa-qoder.dylib.sha256
+          shasum -a 256 "cpa-qoder-darwin-${GOARCH}.tar.gz" > "cpa-qoder-darwin-${GOARCH}.tar.gz.sha256"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            store_zip="cpa-qoder_${version}_darwin_${GOARCH}.zip"
+            zip -j -q "$store_zip" package/cpa-qoder.dylib package/cpa-qoder.h package/cpa-qoder.dylib.sha256
+            shasum -a 256 "$store_zip" > "$store_zip.sha256"
+          fi
+      - name: Upload release assets
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          gh release upload "$RELEASE_TAG" \
+            "cpa-qoder-darwin-${GOARCH}.tar.gz" \
+            "cpa-qoder-darwin-${GOARCH}.tar.gz.sha256" \
+            "cpa-qoder_${version}_darwin_${GOARCH}.zip" \
+            "cpa-qoder_${version}_darwin_${GOARCH}.zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  release:
+    if: needs.prepare-release.outputs.tag != ''
+    needs: [prepare-release, windows-amd64, linux, darwin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The store verifies an archive against a single checksums.txt covering
+      # every platform, so it can only be written once all targets uploaded.
+      - name: Publish checksums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir all-sums --pattern '*.sha256'
+          for sum in all-sums/*.sha256; do
+            if grep -q $'\r' "$sum" || [ -n "$(tail -c1 "$sum")" ]; then
+              echo "$sum must end its entry with LF only" >&2
+              exit 1
+            fi
+          done
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums --pattern 'cpa-qoder_*.zip.sha256'
+          # awk terminates every record it prints, so a file written without a
+          # trailing newline cannot merge two entries into one unreadable line,
+          # and a CRLF file cannot leave a stray return in the asset name.
+          awk '{ sub(/\r$/, ""); if (NF) print }' sums/*.sha256 > checksums.txt
+          for target in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64; do
+            archive="cpa-qoder_${version}_${target}.zip"
+            grep -q " ${archive}\$" checksums.txt || { echo "checksums.txt is missing $archive" >&2; exit 1; }
+          done
+          gh release upload "$TAG" checksums.txt --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

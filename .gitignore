@@ -1,0 +1,10 @@
+package/
+tmp/
+*.dll
+*.so
+*.dylib
+*.h
+*.exe
+*.test
+*.out
+.DS_Store
