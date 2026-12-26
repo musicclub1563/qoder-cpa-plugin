@@ -66,3 +66,96 @@ func TestInlineScriptSyntaxWithNode(t *testing.T) {
 		}
 	}
 }
+
+// stubDOMHarness lets a shell script run under Node with just enough browser
+// API to exercise its top-level boot logic. It exists because a syntax check
+// cannot catch a script that queries DOM nodes before the body was parsed.
+const stubDOMHarness = `'use strict';
+global.setInterval = function () { return 0; };
+global.clearInterval = function () {};
+const elements = {};
+function makeEl(id) {
+  return {
+    id: id, hidden: false, textContent: '', innerHTML: '', value: '', className: '', href: '', disabled: false, open: false, listeners: 0,
+    style: {}, dataset: {},
+    addEventListener: function () { this.listeners++; },
+    querySelectorAll: function () { return []; },
+    querySelector: function () { return makeEl(id + '-child'); },
+    showModal: function () { this.open = true; },
+    close: function () { this.open = false; },
+    setAttribute: function () {},
+    getAttribute: function () { return ''; },
+    closest: function () { return null; },
+    focus: function () {},
+  };
+}
+const store = {};
+const windowStub = {
+  location: { pathname: '/v0/resource/plugins/cpa-qoder/' + process.env.PAGE, search: '?state=teststate', host: 'example.test' },
+  localStorage: { getItem: function (k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; } },
+  fetch: function () { return Promise.reject(new Error('offline')); },
+  matchMedia: function () { return { matches: false }; },
+  open: function () {},
+  parent: null,
+};
+global.window = windowStub;
+global.localStorage = windowStub.localStorage;
+global.fetch = windowStub.fetch;
+global.document = {
+  readyState: 'complete', hidden: false,
+  documentElement: { lang: '', setAttribute: function () {}, getAttribute: function () { return null; } },
+  getElementById: function (id) { return elements[id] || (elements[id] = makeEl(id)); },
+  querySelectorAll: function () { return []; },
+  querySelector: function (sel) { return makeEl(sel); },
+  addEventListener: function () {},
+};
+`
+
+const stubDOMVerify = `
+setTimeout(function () {
+  if (process.env.PAGE === 'login') {
+    const sub = elements['loginSub'] ? elements['loginSub'].textContent : '';
+    if (!sub || sub === '正在检查登录状态…') { console.error('login script stopped before showPane'); process.exit(1); }
+    if (!elements['keyPane'] || elements['keyPane'].hidden !== false) { console.error('keyPane was not shown'); process.exit(1); }
+    if (!elements['keySubmit'] || elements['keySubmit'].listeners < 1) { console.error('keySubmit listener not bound'); process.exit(1); }
+    console.log('OK login: ' + sub);
+  } else {
+    if (!elements['keyForm'] || elements['keyForm'].listeners < 1) { console.error('panel keyForm listener not bound'); process.exit(1); }
+    if (!elements['keyDialog'] || elements['keyDialog'].open !== true) { console.error('keyDialog was not opened'); process.exit(1); }
+    if (!elements['patSubmit'] || elements['patSubmit'].listeners < 1) { console.error('patSubmit listener not bound'); process.exit(1); }
+    console.log('OK panel: key prompt opened');
+  }
+  process.exit(0);
+}, 60);
+`
+
+func TestInlineScriptBootsWithStubDOM(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed; skipping DOM boot check")
+	}
+	dir := t.TempDir()
+	pages := []struct {
+		name string
+		page shellPage
+	}{
+		{"login", loginShell},
+		{"panel", panelShell},
+	}
+	for _, item := range pages {
+		file := filepath.Join(dir, item.name+".boot.js")
+		content := stubDOMHarness + "\n" + inlineScript(t, item.page) + "\n" + stubDOMVerify
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(node, file)
+		cmd.Env = append(os.Environ(), "PAGE="+item.name)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s script failed to boot in stub DOM: %v\n%s", item.name, err, out)
+		}
+		if !strings.Contains(string(out), "OK "+item.name) {
+			t.Fatalf("%s script boot output unexpected: %s", item.name, out)
+		}
+	}
+}

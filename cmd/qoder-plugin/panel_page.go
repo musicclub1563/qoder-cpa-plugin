@@ -29,10 +29,11 @@ func newShellPage(title, css, script, body string) shellPage {
 <title>` + title + `</title>
 <style>
 ` + css + `</style>
-<script>` + script + `</script>
 </head>
 <body>
-` + body + `</body>
+` + body + `
+<script>` + script + `</script>
+</body>
 </html>
 `
 	return shellPage{Body: []byte(page), Policy: policy, Header: policy + "; frame-ancestors 'self'"}
