@@ -159,3 +159,132 @@ func TestInlineScriptBootsWithStubDOM(t *testing.T) {
 		}
 	}
 }
+
+// flowHarness runs a page with a stored management key and a mocked fetch so
+// the whole browser flow can be exercised under Node. It reproduces the CPA
+// host behaviour that matters here: management JSON bodies have every string
+// value HTML-escaped (& -> &amp;) before the browser sees them.
+const flowHarness = `'use strict';
+global.setInterval = function () { return 0; };
+global.clearInterval = function () {};
+const elements = {};
+const store = {};
+const opened = [];
+const requests = [];
+function makeEl(id) {
+  return {
+    id: id, hidden: false, textContent: '', innerHTML: '', value: '', className: '', href: '', disabled: false, open: false,
+    listeners: {}, style: {}, dataset: {}, _children: {},
+    addEventListener: function (type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
+    click: function () {
+      const self = this;
+      (this.listeners.click || []).forEach(function (fn) { fn({ currentTarget: self, target: self, preventDefault: function () {} }); });
+    },
+    querySelectorAll: function () { return []; },
+    querySelector: function (sel) { if (!this._children[sel]) this._children[sel] = makeEl(id + ':' + sel); return this._children[sel]; },
+    showModal: function () { this.open = true; },
+    close: function () { this.open = false; },
+    setAttribute: function () {},
+    getAttribute: function () { return ''; },
+    closest: function () { return null; },
+    focus: function () {},
+  };
+}
+function stubResponse(body) {
+  return { ok: true, status: 200, text: function () { return Promise.resolve(body); } };
+}
+const windowStub = {
+  location: { pathname: '/v0/resource/plugins/cpa-qoder/' + process.env.PAGE, search: '?state=flowtest', host: 'cpa.test' },
+  localStorage: { getItem: function (k) { return store[k] === undefined ? null : store[k]; } },
+  fetch: function (url, options) {
+    requests.push({ url: String(url), body: options && options.body ? String(options.body) : '' });
+    const target = String(url);
+    if (target.indexOf('connect') >= 0) return Promise.resolve(stubResponse(process.env.CONNECT_BODY || '{}'));
+    if (target.indexOf('view') >= 0) return Promise.resolve(stubResponse(process.env.VIEW_BODY || '{}'));
+    return Promise.resolve(stubResponse('{}'));
+  },
+  matchMedia: function () { return { matches: false }; },
+  open: function (url) { opened.push(url); },
+  parent: null,
+};
+global.window = windowStub;
+global.localStorage = windowStub.localStorage;
+global.fetch = windowStub.fetch;
+store['cli-proxy-auth'] = JSON.stringify({ state: { managementKey: 'test-key' } });
+global.document = {
+  readyState: 'complete', hidden: false,
+  documentElement: { lang: '', setAttribute: function () {}, getAttribute: function () { return null; } },
+  getElementById: function (id) { return elements[id] || (elements[id] = makeEl(id)); },
+  querySelectorAll: function () { return []; },
+  querySelector: function (sel) { return makeEl(sel); },
+  addEventListener: function () {},
+};
+`
+
+const loginFlowVerify = `
+setTimeout(function () {
+  elements['oauthBtn'].click();
+  setTimeout(function () {
+    var want = 'https://qoder.com/device/selectAccounts?challenge=abc&challenge_method=S256&client_id=xyz&machine_id=mid&nonce=n';
+    if (opened.length !== 1) { console.error('window.open not called: ' + JSON.stringify(opened)); process.exit(1); }
+    if (opened[0] !== want) { console.error('opened URL not decoded: ' + opened[0]); process.exit(1); }
+    if (elements['oauthLink'].href !== want) { console.error('link href not decoded: ' + elements['oauthLink'].href); process.exit(1); }
+    if (!requests.length || requests[0].url.indexOf('/plugins/qoder/connect') < 0) { console.error('connect route not used: ' + JSON.stringify(requests)); process.exit(1); }
+    console.log('OK login flow');
+    process.exit(0);
+  }, 80);
+}, 40);
+`
+
+const panelFlowVerify = `
+setTimeout(function () {
+  if (elements['hdrVersion'].textContent !== 'v0.1.2') { console.error('version not rendered: ' + elements['hdrVersion'].textContent); process.exit(1); }
+  var stats = elements['hdrStats'].innerHTML || '';
+  if (stats.indexOf('共 <b>1</b> 个凭证') < 0) { console.error('header stats missing: ' + stats); process.exit(1); }
+  var cards = elements['cards'].innerHTML || '';
+  if (cards.indexOf('title="A&amp;B"') < 0) { console.error('label not decoded before esc: ' + cards.slice(0, 500)); process.exit(1); }
+  if (cards.indexOf('A&amp;amp;B') >= 0) { console.error('label double-escaped'); process.exit(1); }
+  if (cards.indexOf('今日已签') < 0) { console.error('check-in chip missing'); process.exit(1); }
+  if (elements['mRemaining'].textContent !== '90') { console.error('remaining metric wrong: ' + elements['mRemaining'].textContent); process.exit(1); }
+  if (elements['keyDialog'].open === true) { console.error('key dialog opened despite stored key'); process.exit(1); }
+  var tbody = elements['statsTable'] && elements['statsTable']._children['tbody'];
+  if (!tbody || tbody.innerHTML.indexOf('A&amp;B 账号') < 0) { console.error('stats table not rendered: ' + (tbody ? tbody.innerHTML.slice(0, 200) : 'missing')); process.exit(1); }
+  console.log('OK panel flow');
+  process.exit(0);
+}, 180);
+`
+
+const sanitizedViewBody = `{"generated_at":"2026-12-26T06:00:00Z","totals":{"accounts":1,"online":1,"cn":0,"global":1,"disabled":0,"remaining":90,"used":10,"total":100,"checked_today":1,"claimable":0,"quota_ok":1,"quota_errors":0},"schedule":{"enabled":true,"time":"09:00","next_run_text":"12-27 09:00","last_auto_ok":0,"last_auto_total":0},"accounts":[{"auth_index":"a1","file_name":"qoder-oauth-a.json","label":"A&amp;B 账号","nickname":"A&amp;B","uid":"u1","auth_method":"oauth","region":"global","status":"正常","status_key":"active","disabled":false,"user_tag":"Free","plan":"Free","quota":{"user_quota":{"total":100,"used":10,"remaining":90,"percentage":0.1,"unit":"credits"},"used":10,"total":100,"remaining":90,"is_quota_exceeded":false,"expires_at":"2027-01-01 00:00"},"checkin":{"status":"checked","ok":true,"already":true,"claimed":1,"claimable":0,"message":"今日已签到"},"models":[{"key":"auto","name":"Auto","credits":"1x"}]}],"models":[{"key":"auto","name":"Auto","credits":"1x","regions":["global"],"accounts":1}],"config":{"plugin_id":"cpa-qoder","plugin_version":"0.1.2","auto_checkin":true,"checkin_time":"09:00","checkin_config":["plugins:","  configs:","    cpa-qoder:"]}}`
+
+const sanitizedConnectBody = `{"status":"authorization_required","url":"https://qoder.com/device/selectAccounts?challenge=abc&amp;challenge_method=S256&amp;client_id=xyz&amp;machine_id=mid&amp;nonce=n"}`
+
+func TestFlowsDecodeHostEscapedJSON(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed; skipping flow check")
+	}
+	dir := t.TempDir()
+	run := func(name, verify string, env ...string) {
+		t.Helper()
+		page := loginShell
+		if name == "panel" {
+			page = panelShell
+		}
+		file := filepath.Join(dir, name+".flow.js")
+		content := flowHarness + "\n" + inlineScript(t, page) + "\n" + verify
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(node, file)
+		cmd.Env = append(append(os.Environ(), "PAGE="+name), env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s flow failed: %v\n%s", name, err, out)
+		}
+		if !strings.Contains(string(out), "OK "+name+" flow") {
+			t.Fatalf("%s flow output unexpected: %s", name, out)
+		}
+	}
+	run("login", loginFlowVerify, "CONNECT_BODY="+sanitizedConnectBody)
+	run("panel", panelFlowVerify, "VIEW_BODY="+sanitizedViewBody)
+}

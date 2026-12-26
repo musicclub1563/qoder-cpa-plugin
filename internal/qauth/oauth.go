@@ -76,7 +76,13 @@ func StartDeviceFlow(regionName string) (*DeviceFlowTicket, error) {
 		nonce = uuid.New().String()
 	}
 
-	machineSum := md5.Sum([]byte("qoder-machine:" + reg.Name + ":" + nonce[:8]))
+	// Stable per-region virtual machine id, matching the proven convention in
+	// ChinaCPA (realm key "cn" / "intl").
+	realmKey := reg.Name
+	if reg.Name == Global.Name {
+		realmKey = "intl"
+	}
+	machineSum := md5.Sum([]byte("qoder-machine:" + realmKey))
 	machineID := hex.EncodeToString(machineSum[:16])
 
 	q := url.Values{}

@@ -80,6 +80,35 @@ const loginScriptTemplate = `
   var memoryKey = '';
   var pollTimer = null;
 
+  // The CPA plugin host HTML-escapes string values in management JSON bodies
+  // (& -> &amp;). Decode once after parsing so the OAuth URL stays usable.
+  function decodeHtmlEntities(text) {
+    return String(text).replace(/&(amp|lt|gt|quot|#34|#39|#x27);/g, function (match, code) {
+      switch (code) {
+        case 'amp': return '&';
+        case 'lt': return '<';
+        case 'gt': return '>';
+        case 'quot': case '#34': return '"';
+        case '#39': case '#x27': return "'";
+        default: return match;
+      }
+    });
+  }
+  function decodeDeep(value) {
+    if (typeof value === 'string') return decodeHtmlEntities(value);
+    if (Array.isArray(value)) {
+      for (var i = 0; i < value.length; i++) value[i] = decodeDeep(value[i]);
+      return value;
+    }
+    if (value && typeof value === 'object') {
+      for (var key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) value[key] = decodeDeep(value[key]);
+      }
+      return value;
+    }
+    return value;
+  }
+
   function $(id) { return document.getElementById(id); }
   function storedKey() {
     try {
@@ -141,9 +170,9 @@ const loginScriptTemplate = `
         try { data = JSON.parse(text); } catch (e) {}
         if (!resp.ok) {
           var msg = data && (data.error || data.message) ? (data.error || data.message) : (text || ('HTTP ' + resp.status));
-          throw { message: String(msg).slice(0, 400) };
+          throw { message: decodeHtmlEntities(String(msg)).slice(0, 400) };
         }
-        return data;
+        return decodeDeep(data);
       });
     });
   }

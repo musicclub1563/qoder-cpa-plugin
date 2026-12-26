@@ -2,8 +2,12 @@ package qauth
 
 import (
 	"bytes"
+	"crypto/md5"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +168,67 @@ func TestCampaignsFromAndCounts(t *testing.T) {
 	}
 	if CampaignID(items[0]) != "c1" {
 		t.Fatalf("campaign id = %q", CampaignID(items[0]))
+	}
+}
+
+func TestStartDeviceFlowParams(t *testing.T) {
+	cnTicket, err := StartDeviceFlow("cn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(cnTicket.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Host != "qoder.com.cn" || parsed.Path != "/device/selectAccounts" {
+		t.Fatalf("cn device URL wrong: %s", cnTicket.URL)
+	}
+	q := parsed.Query()
+	if q.Get("client_id") != CN.OAuthClientID || q.Get("challenge_method") != "S256" {
+		t.Fatalf("cn query basics wrong: %v", q)
+	}
+	if !strings.Contains(q.Get("nonce"), "-") || q.Get("redirect_uri") != CN.OAuthRedirectURI {
+		t.Fatalf("cn nonce/redirect wrong: %v", q)
+	}
+	sum := sha256.Sum256([]byte(cnTicket.Verifier))
+	if q.Get("challenge") != base64.RawURLEncoding.EncodeToString(sum[:]) {
+		t.Fatalf("cn challenge does not match verifier")
+	}
+	cnMachine := md5.Sum([]byte("qoder-machine:cn"))
+	if q.Get("machine_id") != hex.EncodeToString(cnMachine[:16]) {
+		t.Fatalf("cn machine_id = %q", q.Get("machine_id"))
+	}
+
+	globalTicket, err := StartDeviceFlow("global")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err = url.Parse(globalTicket.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Host != "qoder.com" || parsed.Path != "/device/selectAccounts" {
+		t.Fatalf("global device URL wrong: %s", globalTicket.URL)
+	}
+	q = parsed.Query()
+	if q.Get("client_id") != Global.OAuthClientID || q.Get("challenge_method") != "S256" {
+		t.Fatalf("global query basics wrong: %v", q)
+	}
+	if len(q.Get("nonce")) != 32 || strings.Contains(q.Get("nonce"), "-") {
+		t.Fatalf("global nonce = %q, want 32 hex chars", q.Get("nonce"))
+	}
+	if q.Has("redirect_uri") {
+		t.Fatalf("global URL must not carry redirect_uri: %v", q)
+	}
+	globalMachine := md5.Sum([]byte("qoder-machine:intl"))
+	if q.Get("machine_id") != hex.EncodeToString(globalMachine[:16]) {
+		t.Fatalf("global machine_id = %q", q.Get("machine_id"))
+	}
+	sum = sha256.Sum256([]byte(globalTicket.Verifier))
+	if q.Get("challenge") != base64.RawURLEncoding.EncodeToString(sum[:]) {
+		t.Fatalf("global challenge does not match verifier")
+	}
+	if strings.Contains(cnTicket.URL, "&amp;") || strings.Contains(globalTicket.URL, "&amp;") {
+		t.Fatal("device URL contains HTML entities")
 	}
 }
