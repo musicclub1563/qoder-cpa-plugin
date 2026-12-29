@@ -32,7 +32,7 @@
 ## 环境要求
 
 - CLIProxyAPI 7.2.151 或更高（基于插件 SDK v7.2.151，RPC schema 5）
-- Go 1.26
+- Go 1.27.5 或更高
 - 可用的 C 编译器（CGO，生成 `c-shared` 动态库）
 - 支持平台：Windows amd64、Linux amd64/arm64、macOS amd64/arm64
 
